@@ -9,11 +9,21 @@
 --   Ctrl+R  UE4SS 热重载 Lua 脚本（已开启 EnableHotReloadSystem = 1）
 
 local MOD_NAME = "SphericalFlatten"
-local MOD_VERSION = "0.6.0"
+local MOD_VERSION = "0.6.1"
 
--- 客机联机 RPC 节流间隔（约 30Hz）与跨星球安全熔断阈值（100m = 10000cm）
+-- 客机联机 RPC 节流间隔（约 30Hz）、跨星球安全熔断阈值（100m = 10000cm）与日志轮转阈值（512KB）
 local CLIENT_SUBMIT_INTERVAL = 0.033
 local MAX_ALTITUDE_DELTA_CM = 10000.0
+local MAX_LOG_SIZE_BYTES = 512 * 1024
+
+-- 顶部单次加载 UEHelpers，避免热路径反复 require
+local UEHelpers = nil
+do
+    local okH, mod = pcall(require, "UEHelpers")
+    if okH and mod then
+        UEHelpers = mod
+    end
+end
 
 -- 前向声明（供 GetPlanetCenter 在切换星球时安全更新状态文件）
 local WriteStatusFile
@@ -60,16 +70,11 @@ local State = {
     sawServerRpcInThisCall = false, -- 客机预测时检测游戏内部是否已自动发送 ServerDoDeformation
     lastClientSubmitClock = 0,     -- 客机 30Hz 节流时间戳
     lastFuseWarnClock = 0,         -- 100m 熔断警告限频时间戳
-    dumpedParamsOnce = false,      -- 是否已经打印过一次 FDeformationParamsT2 实际字段
-    dumpedGameStateDeformOnce = false, -- 是否已经捕获过一次 AstroGameState:DoDeformation
-    dumpedTargetOnce = false,      -- 是否已经打印过一次 ServerDoDeformTarget 参数信息
     dumpedToolHitOnce = false,     -- 是否已经打印过一次 toolHit (FHitResult) 实际字段
-    dumpedClientDeformOnce = 0,    -- 只读探针：记录前 3 次 ClientDoDeformation 字段
-    deformLogCount = 0,            -- 调试计数：记录前几次 ServerDoDeformation 改写详情
-    gsDeformLogCount = 0,          -- 调试计数：记录前 10 次 AstroGameState:DoDeformation 改写详情
-    handleUsingLogCount = 0,       -- 调试计数：记录前 3 次 HandleTerrainTool isUsing=true 改写详情
-    handleStartedLogCount = 0,     -- 调试计数：记录前 3 次 HandleTerrainTool started=true 详情
-    localFlattenClock = 0,         -- 本地玩家在 HandleTerrainTool 中执行整平的最近时间戳
+    cachedPC = nil,                -- O(1) 缓存的本地 PlayerController（每次使用前 IsValid 校验）
+    cachedGameState = nil,         -- O(1) 缓存的 AstroGameState（每次使用前 IsValid 校验）
+    lastGameStateName = nil,       -- 上次观测到的 GameState 全名（无 NotifyOnNewObject 检测切档）
+    gameStateWasInvalidated = false, -- 旧 GameState 失效标记（重建后自动重置星球与锁高状态）
     deformStructInspected = false, -- 是否已经检查过 /Script/Terrain2.DeformationParamsT2 字段结构
     deformStructFields = {},       -- 字段名 -> 类型名映射（仅填充真实存在的字段，防 UE4SS 报错）
     deformStructFieldCount = 0,    -- 探测到的真实字段数量
@@ -109,6 +114,21 @@ local STROKE_IDLE_RESET_SEC = 0.65
 -- ============================================================
 -- 日志工具
 -- ============================================================
+-- 日志超过阈值时自动轮转为 .old，避免无限追加
+local function RotateLogIfNeeded()
+    pcall(function()
+        local f = io.open(LOG_PATH, "rb")
+        if not f then return end
+        local size = f:seek("end")
+        f:close()
+        if type(size) == "number" and size > MAX_LOG_SIZE_BYTES then
+            local oldPath = LOG_PATH .. ".old"
+            pcall(os.remove, oldPath)
+            pcall(os.rename, LOG_PATH, oldPath)
+        end
+    end)
+end
+
 local function AppendFile(path, line)
     local ok, f = pcall(io.open, path, "a")
     if ok and f then
@@ -243,9 +263,8 @@ local function IsLocalController(pc)
     if ok then
         return isLocal == true
     end
-    -- 若缺少 IsLocalPlayerController 反射，保守比对 UEHelpers
-    local okH, UEHelpers = pcall(require, "UEHelpers")
-    if okH and UEHelpers and UEHelpers.GetPlayerController then
+    -- 若缺少 IsLocalPlayerController 反射，保守比对顶部缓存的 UEHelpers
+    if UEHelpers and UEHelpers.GetPlayerController then
         local okPc, localPc = pcall(UEHelpers.GetPlayerController)
         if okPc and IsValidUObject(localPc) then
             return SafeGetFullName(pc) == SafeGetFullName(localPc)
@@ -258,10 +277,15 @@ end
 -- 获取本地玩家、地形工具与当前星球球心
 -- ============================================================
 local function GetLocalPlayerController()
-    local okH, UEHelpers = pcall(require, "UEHelpers")
-    if okH and UEHelpers and UEHelpers.GetPlayerController then
+    if IsValidUObject(State.cachedPC) and IsLocalController(State.cachedPC) then
+        return State.cachedPC
+    end
+    State.cachedPC = nil
+
+    if UEHelpers and UEHelpers.GetPlayerController then
         local ok, pc = pcall(UEHelpers.GetPlayerController)
         if ok and IsValidUObject(pc) then
+            State.cachedPC = pc
             return pc
         end
     end
@@ -269,6 +293,7 @@ local function GetLocalPlayerController()
     if okFind and controllers then
         for _, pc in ipairs(controllers) do
             if IsLocalController(pc) then
+                State.cachedPC = pc
                 return pc
             end
         end
@@ -461,48 +486,8 @@ local function SampleAimLocation(pc)
 end
 
 -- ============================================================
--- 反射结构探测与 PageUp 诊断导出
+-- PageUp 反射诊断导出
 -- ============================================================
-local function ProbeDeformParamsFields(paramsObj)
-    local fields = {}
-    -- 先尝试反射遍历 UStruct 属性（部分 UE4SS 版本对 Struct 实例支持 GetStruct/ForEachProperty）
-    local okEach = pcall(function()
-        if paramsObj.ForEachProperty then
-            paramsObj:ForEachProperty(function(prop)
-                local pName = prop:GetFName():ToString()
-                local pClass = prop:GetClass():GetFName():ToString()
-                table.insert(fields, pName .. ":" .. pClass)
-            end)
-        end
-    end)
-
-    -- 补充显式字段探测（确保即使 ForEachProperty 不可用也能看到关键字段）
-    if #fields == 0 then
-        local candidates = {
-            "Instigator", "Location", "Center", "Normal", "DeformationNormal",
-            "DeltaTime", "Intensity", "Scale", "Radius", "Shape", "Operation",
-            "SequenceNumber", "HardnessPenetration", "ForceRemoveDecorators",
-            "CreativeModeNoResourceCollection", "bUseAlternatePolygonization",
-            "bEasyUnbury", "bForceUnburyWithNoDeformationEvent", "AutoCreateResourceEfficiency",
-            "MaterialIndex", "MaterialOverride"
-        }
-        for _, name in ipairs(candidates) do
-            local ok, val = pcall(function() return paramsObj[name] end)
-            if ok and val ~= nil then
-                local vStr = tostring(val)
-                local vec = SafeReadVec(val)
-                if vec then
-                    vStr = FormatVec(vec)
-                end
-                table.insert(fields, string.format("%s=%s(%s)", name, vStr, type(val)))
-            end
-        end
-    end
-
-    Log("探测到 FDeformationParamsT2 字段: " .. table.concat(fields, ", "),
-        "FDeformationParamsT2 fields: " .. table.concat(fields, ", "))
-end
-
 local function DumpClassReflection(lines, classPath, sampleObj)
     table.insert(lines, "------------------------------------------------------------")
     table.insert(lines, "Class: " .. classPath)
@@ -627,34 +612,7 @@ local function RunReflectionDump()
 end
 
 -- ============================================================
--- 核心球面整平数学计算
--- ============================================================
-local function ComputeSphericalTarget(pos, center)
-    local v = VecSub(pos, center)
-    local d = VecLen(v)
-    if d < 1.0 then
-        return nil, nil, d, nil
-    end
-
-    local targetR
-    if State.radiusLocked and State.lockedRadius and State.lockedRadius > 1.0 then
-        targetR = State.lockedRadius
-    else
-        if State.strokeRadius == nil then
-            State.strokeRadius = d
-            Log(string.format("新整平笔划自动基准半径 R = %.2f (cm)", targetR or d),
-                string.format("New stroke R = %.2f", d))
-        end
-        targetR = State.strokeRadius
-    end
-
-    local n = VecScale(v, 1.0 / d)
-    local spherePos = VecAdd(center, VecScale(n, targetR))
-    return n, spherePos, d, targetR
-end
-
--- ============================================================
--- Hook 回调
+-- Hook 注册辅助
 -- ============================================================
 local function TryRegisterHook(key, funcPath, callback)
     if State.hooksRegistered[key] then
@@ -674,138 +632,8 @@ local function TryRegisterHook(key, funcPath, callback)
     end
 end
 
--- 检查 FDeformationParamsT2 是否属于房主本地玩家（防止联机误改队友操作）
-local function IsLocalDeformInstigator(params, pc)
-    local inst = nil
-    pcall(function() inst = params.Instigator end)
-    if inst ~= nil and IsValidUObject(inst) then
-        local instName = SafeGetFullName(inst)
-        local localNames = {}
-        local pawn = GetLocalPawn(pc)
-        local tool = GetLocalDeformTool(pc)
-        if IsValidUObject(pawn) then localNames[SafeGetFullName(pawn)] = true end
-        if IsValidUObject(tool) then localNames[SafeGetFullName(tool)] = true end
-        if IsValidUObject(pc) then localNames[SafeGetFullName(pc)] = true end
-        return localNames[instName] == true
-    end
-    -- Instigator 为空时，仅在房主本地刚执行整平操作（0.5s 内）时介入
-    return (os.clock() - State.localFlattenClock) < 0.5
-end
-
--- 公共处理：将球面等高投影与天顶法线写入 FDeformationParamsT2
-local function ApplySphericalToDeformParams(params, pc, sourceTag)
-    if params == nil then return end
-
-    -- 首次收到结构体时打印真实字段名，方便核对或热重载修正
-    if not State.dumpedParamsOnce then
-        State.dumpedParamsOnce = true
-        ProbeDeformParamsFields(params)
-    end
-
-    -- 仅在开启总开关时介入
-    if not State.enabled then return end
-
-    -- 读取变形操作类型 Operation，非整平类一律原样放行
-    local rawOp = nil
-    pcall(function() rawOp = params.Operation end)
-    local opNum = SafeToNumber(rawOp)
-    if opNum == nil or not FLATTEN_OPS[opNum] then
-        return
-    end
-
-    -- 联机队友防误伤校验
-    if not IsLocalDeformInstigator(params, pc) then
-        return
-    end
-
-    -- 读取目标位置字段（兼容 Location / Center）
-    local locField = nil
-    local pos = nil
-    for _, cand in ipairs({ "Location", "Center" }) do
-        local okRead, v = pcall(function() return SafeReadVec(params[cand]) end)
-        if okRead and v then
-            locField = cand
-            pos = v
-            break
-        end
-    end
-    if not pos or not locField then
-        if State.gsDeformLogCount < 5 then
-            State.gsDeformLogCount = State.gsDeformLogCount + 1
-            Log("警告(" .. sourceTag .. "): 未找到 Location/Center 字段，跳过本次改写",
-                "WARN: Location/Center missing")
-        end
-        return
-    end
-
-    -- 缓存最近瞄准点供 Home 锁高
-    State.lastAimLocation = pos
-    State.lastAimClock = os.clock()
-
-    -- 未锁高且距上次整平超过阈值，视作新笔划重置 strokeRadius
-    local now = os.clock()
-    if not State.radiusLocked and (now - State.lastDeformClock) > STROKE_IDLE_RESET_SEC then
-        State.strokeRadius = nil
-    end
-    State.lastDeformClock = now
-
-    -- 获取当前星球球心
-    local center = GetPlanetCenter(pos, pc)
-    if not center then
-        if State.gsDeformLogCount < 5 then
-            State.gsDeformLogCount = State.gsDeformLogCount + 1
-            Log("警告(" .. sourceTag .. "): 未获取到星球球心 SolarBody，跳过本次改写",
-                "WARN: SolarBody center missing")
-        end
-        return
-    end
-
-    -- 计算球面天顶法线与等高球面投影点
-    local newNormal, newPos, curDist, targetR = ComputeSphericalTarget(pos, center)
-    if not newNormal or not newPos then
-        return
-    end
-
-    -- 读出修改前法线以便日志核对
-    local oldNormal = nil
-    pcall(function() oldNormal = SafeReadVec(params.Normal) end)
-
-    -- 写回 Normal（若存在 DeformationNormal 也一并写回）与 Location/Center
-    local okN, modeN = SafeWriteVecField(params, "Normal", newNormal)
-    local okDN, modeDN = false, "skip"
-    pcall(function()
-        if params.DeformationNormal ~= nil then
-            okDN, modeDN = SafeWriteVecField(params, "DeformationNormal", newNormal)
-        end
-    end)
-    local okL, modeL = SafeWriteVecField(params, locField, newPos)
-
-    local isGS = (sourceTag == "GameState:DoDeformation")
-    local count = isGS and State.gsDeformLogCount or State.deformLogCount
-    local limit = isGS and 10 or 5
-    if count < limit then
-        if isGS then
-            State.gsDeformLogCount = count + 1
-        else
-            State.deformLogCount = count + 1
-        end
-        local opName = DEFORM_TYPE_NAMES[opNum] or tostring(opNum)
-        Log(string.format(
-            "%s 整平改写 #%d [%s] d=%.2f -> R=%.2f | pos(%s): %s -> %s [%s/%s] | n: %s -> %s [%s/%s] | dn:[%s/%s]",
-            sourceTag, count + 1, opName, curDist, targetR, locField,
-            FormatVec(pos), FormatVec(newPos), tostring(okL), tostring(modeL),
-            FormatVec(oldNormal), FormatVec(newNormal), tostring(okN), tostring(modeN),
-            tostring(okDN), tostring(modeDN)
-        ), string.format(
-            "%s #%d [%s] d=%.1f->R=%.1f (L:%s/%s N:%s/%s)",
-            sourceTag, count + 1, opName, curDist, targetR,
-            tostring(okL), tostring(modeL), tostring(okN), tostring(modeN)
-        ))
-    end
-end
-
 -- ============================================================
--- v0.4.0 主动构造 FDeformationParamsT2 并调用 AstroGameState:DoDeformation
+-- 主动构造 FDeformationParamsT2 并调用 AstroGameState:DoDeformation
 -- ============================================================
 local function InspectDeformationParamsStruct(force)
     if State.deformStructInspected and not force then
@@ -867,34 +695,83 @@ local function InspectDeformationParamsStruct(force)
     return fields, #list
 end
 
+-- 观测到有效 GameState 时对比名称/失效标记，替代全局 NotifyOnNewObject 检测切换存档
+local function NotifyGameStateObserved(gs)
+    local gsName = SafeGetFullName(gs)
+    if gsName == "<invalid>" or gsName == "<unknown>" then return end
+    local changed = State.gameStateWasInvalidated or (State.lastGameStateName ~= nil and State.lastGameStateName ~= gsName)
+    State.gameStateWasInvalidated = false
+    State.lastGameStateName = gsName
+    if changed then
+        State.radiusLocked = false
+        State.lockedRadius = nil
+        State.lockedPlanetName = nil
+        State.strokeRadius = nil
+        State.lastPlanetCenter = nil
+        State.lastPlanetName = nil
+        State.lastAimLocation = nil
+        State.lastClientSubmitClock = 0
+        State.lastActiveDeformClock = 0
+        State.inSelfDeformCall = false
+        State.cachedPC = nil
+        Log("检测到新 GameState，已重置星球缓存与海拔锁定状态",
+            "New GameState -> reset planet & altitude lock")
+        WriteStatusFile("新存档已就绪，已重置旧海拔锁定")
+    end
+end
+
+-- O(1) 缓存直读优先，仅在缓存缺失或失效时回退 World.GameState 与 FindAllOf
 local function GetAstroGameState(pc)
-    local okList, list = pcall(FindAllOf, "AstroGameState")
-    if okList and list then
-        for _, gs in ipairs(list) do
-            if IsValidUObject(gs) and not SafeGetFullName(gs):find("Default__") then
-                return gs
+    if State.cachedGameState ~= nil then
+        if IsValidUObject(State.cachedGameState) then
+            return State.cachedGameState
+        end
+        State.gameStateWasInvalidated = true
+        State.cachedGameState = nil
+    end
+
+    local found = nil
+
+    -- 优先级 1：从传入控制器（或缓存控制器）的 GetWorld().GameState 读取（O(1)）
+    local refPc = IsValidUObject(pc) and pc or (IsValidUObject(State.cachedPC) and State.cachedPC or nil)
+    if refPc then
+        local okW, w = pcall(function() return refPc:GetWorld() end)
+        if okW and IsValidUObject(w) then
+            local okGS, gs = pcall(function() return w.GameState end)
+            if okGS and IsValidUObject(gs) and not SafeGetFullName(gs):find("Default__") then
+                found = gs
             end
         end
     end
-    -- 回退：从 World.GameState 获取
-    local okH, UEHelpers = pcall(require, "UEHelpers")
-    if okH and UEHelpers and UEHelpers.GetWorld then
+
+    -- 优先级 2：从顶部缓存的 UEHelpers.GetWorld().GameState 读取（O(1)）
+    if not found and UEHelpers and UEHelpers.GetWorld then
         local okW, w = pcall(UEHelpers.GetWorld)
         if okW and IsValidUObject(w) then
             local okGS, gs = pcall(function() return w.GameState end)
-            if okGS and IsValidUObject(gs) then
-                return gs
+            if okGS and IsValidUObject(gs) and not SafeGetFullName(gs):find("Default__") then
+                found = gs
             end
         end
     end
-    if IsValidUObject(pc) then
-        local okW2, w2 = pcall(function() return pc:GetWorld() end)
-        if okW2 and IsValidUObject(w2) then
-            local okGS2, gs2 = pcall(function() return w2.GameState end)
-            if okGS2 and IsValidUObject(gs2) then
-                return gs2
+
+    -- 优先级 3（最后兜底）：全表查找非默认实例
+    if not found then
+        local okList, list = pcall(FindAllOf, "AstroGameState")
+        if okList and list then
+            for _, gs in ipairs(list) do
+                if IsValidUObject(gs) and not SafeGetFullName(gs):find("Default__") then
+                    found = gs
+                    break
+                end
             end
         end
+    end
+
+    if found then
+        State.cachedGameState = found
+        NotifyGameStateObserved(found)
+        return found
     end
     return nil
 end
@@ -989,79 +866,33 @@ WriteStatusFile = function(eventText)
 end
 
 local function SetupHooks()
-    -- 0. 全游戏地形变形真正总闸门（v0.3.0）：/Script/Astro.AstroGameState:DoDeformation
-    TryRegisterHook("GameStateDoDeformation", "/Script/Astro.AstroGameState:DoDeformation",
-        function(Context, ParamsParam, Arg2Param)
-            -- 重入守卫：跳过本插件自己主动调用的 DoDeformation
-            if State.inSelfDeformCall then return end
-            local ok, err = pcall(function()
-                local params = UnwrapParam(ParamsParam)
-                local pc = GetLocalPlayerController()
-
-                -- 首次捕获时诊断参数类型（兜底确认 FDeformationParamsT2 在哪个参数位）
-                if not State.dumpedGameStateDeformOnce then
-                    State.dumpedGameStateDeformOnce = true
-                    local a2 = UnwrapParam(Arg2Param)
-                    Log(string.format("首次捕获 AstroGameState:DoDeformation | arg1=%s (%s) | arg2=%s (%s)",
-                        tostring(params), type(params), tostring(a2), type(a2)),
-                        "Captured AstroGameState:DoDeformation")
-                end
-
-                -- 若 arg1 不是预期结构体而 arg2 含 Operation 字段，自动回退
-                if params == nil then
-                    params = UnwrapParam(Arg2Param)
-                end
-                ApplySphericalToDeformParams(params, pc, "GameState:DoDeformation")
-            end)
-            if not ok then
-                Log("AstroGameState:DoDeformation Hook 异常: " .. tostring(err),
-                    "ERR GameState:DoDeformation: " .. tostring(err))
-            end
-        end
-    )
-
-    -- 1. 联机客户端地形变形 RPC：/Script/Astro.AstroPlayerController:ServerDoDeformation
+    -- 1. 客机预测防双倍发包标记：/Script/Astro.AstroPlayerController:ServerDoDeformation
     TryRegisterHook("ServerDoDeformation", "/Script/Astro.AstroPlayerController:ServerDoDeformation",
-        function(Context, ParamsParam)
-            -- 重入守卫：若处于客机主动本地预测期间，标记游戏已自动发过 RPC，防止重复发送双倍包
+        function()
             if State.inSelfDeformCall then
                 State.sawServerRpcInThisCall = true
-                return
-            end
-            local ok, err = pcall(function()
-                local pc = UnwrapParam(Context)
-                -- 仅对房主本地玩家生效，绝不干扰联机队友提交的地形数据包
-                if not IsLocalController(pc) then
-                    return
-                end
-                local params = UnwrapParam(ParamsParam)
-                ApplySphericalToDeformParams(params, pc, "ServerDoDeformation")
-            end)
-            if not ok then
-                Log("ServerDoDeformation Hook 异常: " .. tostring(err),
-                    "ERR ServerDoDeformation: " .. tostring(err))
             end
         end
     )
 
-    -- 2. 笔划起止（仅作辅助诊断，不再在拖动中无条件重置 strokeRadius）
-    TryRegisterHook("ServerBeginDeforming", "/Script/Astro.DeformTool:ServerBeginDeforming",
-        function(Context)
-        end
-    )
-
-    -- 3. 笔划结束：/Script/Astro.DeformTool:ServerEndDeforming
+    -- 2. 笔划结束（仅响应本地地形枪，避免联机队友松手误重置房主笔划）
     TryRegisterHook("ServerEndDeforming", "/Script/Astro.DeformTool:ServerEndDeforming",
         function(Context)
             pcall(function()
-                if not State.radiusLocked then
-                    State.strokeRadius = nil
+                if State.radiusLocked or State.strokeRadius == nil then return end
+                local ctxTool = UnwrapParam(Context)
+                local localTool = GetLocalDeformTool(State.cachedPC)
+                if IsValidUObject(ctxTool) and IsValidUObject(localTool) then
+                    if SafeGetFullName(ctxTool) ~= SafeGetFullName(localTool) then
+                        return
+                    end
                 end
+                State.strokeRadius = nil
             end)
         end
     )
 
-    -- 4. 核心拦截点（v0.2.0 实测反射主入口）：/Script/Astro.DeformTool:HandleTerrainTool
+    -- 3. 核心拦截点：/Script/Astro.DeformTool:HandleTerrainTool
     --    真实签名：(Controller, toolHit, ClickResult, startedInteraction, endedInteraction, isUsingTool, justActivated, canUse)
     TryRegisterHook("HandleTerrainTool", "/Script/Astro.DeformTool:HandleTerrainTool",
         function(Context, ControllerParam, ToolHitParam, ClickResultParam, StartedParam, EndedParam, IsUsingParam, JustActivatedParam, CanUseParam)
@@ -1076,6 +907,9 @@ local function SetupHooks()
                 else
                     controller = GetLocalPlayerController()
                 end
+
+                -- 平时命中 O(1) 缓存仅 1 次 IsValid，切换存档后掏枪即刻重置旧锁高
+                GetAstroGameState(controller)
 
                 -- Pre-Hook 开头先记录上一帧留在 tool 上的 HitLocation / HitNormal
                 local prevHitLoc = nil
@@ -1154,11 +988,7 @@ local function SetupHooks()
                     return
                 end
 
-                -- 标记本地玩家正在执行整平（辅助区分联机房主与队友）
                 local now = os.clock()
-                if isUsing or started then
-                    State.localFlattenClock = now
-                end
 
                 -- 未锁高时：仅在空闲超时后重置 strokeRadius（避免单次拖动内频繁重置）
                 if not State.radiusLocked and isUsing and (now - State.lastDeformClock) > STROKE_IDLE_RESET_SEC then
@@ -1390,43 +1220,6 @@ local function SetupHooks()
             end
         end
     )
-
-    -- 5. 辅助探测：/Script/Astro.DeformTool:ServerDoDeformTarget
-    TryRegisterHook("ServerDoDeformTarget", "/Script/Astro.DeformTool:ServerDoDeformTarget",
-        function(Context, TargetParam, HitNormalParam)
-            pcall(function()
-                if not State.dumpedTargetOnce then
-                    State.dumpedTargetOnce = true
-                    local t = UnwrapParam(TargetParam)
-                    local n = UnwrapParam(HitNormalParam)
-                    Log(string.format("首次捕获 ServerDoDeformTarget: arg1=%s arg2=%s",
-                        tostring(t), tostring(n)),
-                        "Captured ServerDoDeformTarget")
-                end
-            end)
-        end
-    )
-
-    -- 6. 只读探针：/Script/Astro.AstroPlayerController:ClientDoDeformation（仅前 3 次记录字段与 Operation，不改写）
-    TryRegisterHook("ClientDoDeformation", "/Script/Astro.AstroPlayerController:ClientDoDeformation",
-        function(Context, ParamsParam)
-            pcall(function()
-                if State.dumpedClientDeformOnce >= 3 then return end
-                State.dumpedClientDeformOnce = State.dumpedClientDeformOnce + 1
-                local params = UnwrapParam(ParamsParam)
-                if params == nil then return end
-                local rawOp = nil
-                pcall(function() rawOp = params.Operation end)
-                local opNum = SafeToNumber(rawOp)
-                Log(string.format("只读探针 ClientDoDeformation #%d | Operation=%s(%s)",
-                    State.dumpedClientDeformOnce, tostring(opNum), tostring(DEFORM_TYPE_NAMES[opNum] or "?")),
-                    string.format("Probe ClientDoDeformation #%d op=%s", State.dumpedClientDeformOnce, tostring(opNum)))
-                if State.dumpedClientDeformOnce == 1 then
-                    ProbeDeformParamsFields(params)
-                end
-            end)
-        end
-    )
 end
 
 -- ============================================================
@@ -1448,15 +1241,12 @@ local function ToggleEnabled()
     if not CheckKeyDebounce("INS") then return end
     ExecuteInGameThread(function()
         SetupHooks() -- 确保延迟加载场景下所有 Hook 已就绪
+        GetAstroGameState(GetLocalPlayerController())
         State.enabled = not State.enabled
         if not State.radiusLocked then
             State.strokeRadius = nil
         end
         if State.enabled then
-            State.deformLogCount = 0
-            State.gsDeformLogCount = 0
-            State.handleUsingLogCount = 0
-            State.handleStartedLogCount = 0
             State.activeDeformLogCount = 0
             State.lastActiveDeformClock = 0
             State.lastClientSubmitClock = 0
@@ -1478,6 +1268,7 @@ local function ToggleRadiusLock()
     if not CheckKeyDebounce("HOME") then return end
     ExecuteInGameThread(function()
         SetupHooks()
+        GetAstroGameState(GetLocalPlayerController())
         if State.radiusLocked then
             State.radiusLocked = false
             State.lockedRadius = nil
@@ -1538,6 +1329,7 @@ end
 -- ============================================================
 -- 初始化入口
 -- ============================================================
+RotateLogIfNeeded()
 Log(string.format("%s v%s 已加载 | Insert=开关 Home=锁高 PageUp=反射导出 | 日志: %s",
     MOD_NAME, MOD_VERSION, LOG_PATH),
     string.format("Loaded v%s (Insert=Toggle, Home=LockRadius, PageUp=Dump)", MOD_VERSION))
@@ -1550,28 +1342,5 @@ pcall(RegisterKeyBind, Key.INS, ToggleEnabled)
 pcall(RegisterKeyBind, Key.HOME, ToggleRadiusLock)
 pcall(RegisterKeyBind, Key.PAGE_UP, TriggerReflectionDump)
 
--- 在 PlayerController / GameState 创建或重载时补一次 Hook，确保冷启动与切换存档稳定生效
-pcall(NotifyOnNewObject, "/Script/Astro.AstroPlayerController", function()
-    ExecuteInGameThread(function()
-        SetupHooks()
-    end)
-end)
-pcall(NotifyOnNewObject, "/Script/Astro.AstroGameState", function()
-    ExecuteInGameThread(function()
-        -- 回主菜单 / 加载新存档重建 GameState 时，彻底清空星球与海拔锁定缓存
-        State.radiusLocked = false
-        State.lockedRadius = nil
-        State.lockedPlanetName = nil
-        State.strokeRadius = nil
-        State.lastPlanetCenter = nil
-        State.lastPlanetName = nil
-        State.lastAimLocation = nil
-        State.lastClientSubmitClock = 0
-        State.lastActiveDeformClock = 0
-        State.inSelfDeformCall = false
-        Log("检测到新 GameState，已重置星球缓存与海拔锁定状态",
-            "New GameState -> reset planet & altitude lock")
-        WriteStatusFile("新存档已就绪，已重置旧海拔锁定")
-        SetupHooks()
-    end)
-end)
+-- 兼容存档中途按 Ctrl+R 热重载：初始化时静默建立一次当前 GameState 基准（不再挂全局 NotifyOnNewObject）
+pcall(function() GetAstroGameState(GetLocalPlayerController()) end)
