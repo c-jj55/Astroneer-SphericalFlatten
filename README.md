@@ -1,0 +1,171 @@
+# Astroneer - Spherical Flatten (`v0.6.0`)
+
+> **English Summary:** A lightweight **UE4SS Lua mod** for *Astroneer* that replaces the vanilla tangent-plane flattening brush with continuous **spherical (iso-radius) flattening** centered on the current planet. Lock a target altitude radius with `Home` and flatten across the planet seamlessly without slopes or steps. Supports both host and multiplayer clients (via local prediction + 30Hz throttled RPC), makes no edits to `.pak` assets or save formats, and includes an optional click-through external overlay (`StartOverlay.vbs`). Requires [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS/releases) (not bundled). Tested on Steam `1.47.12.0 Shipping` (UE 4.27) with `UE4SS v4.0.0`.
+
+<!-- 建议上线前放一张原版变斜 vs 本插件等高球面的对比图或短 GIF -->
+<!-- ![Demo](docs/demo.gif) -->
+
+---
+
+## 核心功能与解决的原版痛点
+
+在《Astroneer（异星探险家）》原版中，大面积整平地面一直存在几个结构性痛点：
+
+- **原版整平（`Ctrl`）**：拉出的是**直板切平面**，星球是球形的，拉远后必然越铺越歪、逐渐变成上坡。
+- **对齐模组（Alignment Mod）**：只在**落笔瞬间**对齐一次球心，拖动过程仍按切面延伸，松手续接容易起台阶。
+- **整平块（Leveling Block）**：受限于全局固定的体素网格朝向，通常仅在南北极和赤道 4 个传送网关正中心才垂直于重力，其他位置放置必然倾斜。
+
+本插件通过 UE4SS 拦截 `DeformTool:HandleTerrainTool`，在开启球面整平且处于整平模式时屏蔽原版切面提交，实时根据 **笔刷当前世界落点** 与 **星球球心 `SolarBody:GetCenter()`** 计算当地反重力法线和等高球面投影点，直接提交给游戏原生体素地形接口：
+
+- **任意地点连续球面整平**：绕星球铺设也能持续贴合球面、垂直重力，解决“越铺越歪”。
+- **一键锁定基准海拔（`Home`）**：锁高后松手重来、绕开平台或走到基地另一端，都能按同一球面半径无缝衔接。
+- **内置防炸保护**：
+  - 跨星球自动解除旧星球海拔锁定，重建 `GameState`（回主菜单/切换存档）自动清空缓存；
+  - 内置 **100 米物理差值熔断**，防止误带旧高度把地形拉坏；
+  - `SequenceNumber` 按 `UInt16` 回环，`MaterialIndex = -1` 避免篡改地表原有材质颜色。
+- **独立鼠标穿透状态浮窗（完全可选）**：因游戏原生私有通知 RPC 容易触发 C++ 空指针闪退，改用外部半透明顶置状态条，仅以 `FileShare.ReadWrite` 方式读取 `status.txt`，不侵入游戏进程 UI。如果不需要或不想运行外部脚本，直接省略浮窗文件也不影响插件本体使用。
+
+---
+
+## 实测环境
+
+| 项目 | 实测版本 / 说明 |
+| :--- | :--- |
+| 游戏平台与版本 | **Steam `1.47.12.0 Shipping`**（Unreal Engine `4.27`） |
+| 运行框架 | **RE-UE4SS `v4.0.0`** |
+| 测试覆盖范围 | **仅在作者本人与朋友的两台 Windows Steam 电脑上运行测试过**，未在其他硬件、系统或环境做广泛兼容性测试 |
+| 联机实测状态 | 房主端已实测可用；`v0.6.0` 客机本地预测 + 30Hz 节流同步逻辑尚待更多联机实测 |
+| 其他游戏版本 / XGP（Microsoft Store）版 | **未测试**（不保证兼容） |
+
+---
+
+## 前置依赖：安装与配置 RE-UE4SS
+
+本仓库**不包含**任何 UE4SS 第三方二进制文件（如 `dwmapi.dll`、`UE4SS.dll`），请先从官方仓库下载：
+
+1. 前往 **RE-UE4SS 官方发布页**：<https://github.com/UE4SS-RE/RE-UE4SS/releases>
+2. 下载 **`UE4SS_v4.0.0.zip`**（不要下载 `zDEV-` 开发版）。
+3. 将压缩包中的 `dwmapi.dll` 和 `ue4ss\` 文件夹解压到游戏目录：
+   ```text
+   <Astroneer 安装目录>\Astro\Binaries\Win64\
+   ```
+   > 目录定位方式：在 Steam 库中右键 **ASTRONEER** → **管理** → **浏览本地文件**，再进入 `Astro\Binaries\Win64\`（目录下应能看到 `Astro-Win64-Shipping.exe`）。
+
+### 必改配置项（`ue4ss\UE4SS-settings.ini`）
+
+用记事本打开 `Astro\Binaries\Win64\ue4ss\UE4SS-settings.ini`，核对并修改以下 4 项（避免 UE 4.27 版《Astroneer》在启动或加载存档时崩溃）：
+
+```ini
+[EngineVersionOverride]
+MajorVersion = 4
+MinorVersion = 27
+
+[General]
+bUseUObjectArrayCache = false
+EnableHotReloadSystem = 1
+```
+
+---
+
+## 安装步骤
+
+1. **完全退出游戏**（确认 `Astro.exe` 与 `Astro-Win64-Shipping.exe` 均已结束）。
+2. 先完成上一节的 **RE-UE4SS `v4.0.0`** 安装与配置。
+3. 前往本仓库右侧的 **Releases** 页面下载最新发布的纯插件压缩包并解压，将里面的 `ue4ss\` 文件夹（以及可选的 `StartOverlay.vbs`）复制合并到 `<Astroneer 安装目录>\Astro\Binaries\Win64\`。
+4. 合并完成后，目录结构应如下所示：
+   ```text
+   Astro\Binaries\Win64\
+   ├── dwmapi.dll
+   ├── StartOverlay.vbs                （可选，不需要浮窗可不放）
+   └── ue4ss\
+       └── Mods\
+           └── SphericalFlatten\
+               ├── enabled.txt
+               ├── overlay.ps1         （浮窗脚本，随 StartOverlay.vbs 使用）
+               └── Scripts\
+                   └── main.lua
+   ```
+   > 插件自带 `enabled.txt`，UE4SS 会自动加载。若你习惯统一用 `ue4ss\Mods\mods.txt` 管理，也可在其中追加一行 `SphericalFlatten : 1`。
+
+---
+
+## 快速上手与快捷键
+
+### 游戏内基本用法
+
+1. 掏出地形工具，按住原版整平键（默认 `Ctrl`）进入整平模式。
+2. 按 **`Insert`** 开启球面整平，此时直接按住左键拖拽即可沿当前球面水平铺开。
+3. 如需整片基地严格保持同一海拔：将笔刷对准基准地面按一下 **`Home`** 锁定半径 `R`，之后松手续接或换位置铺地都会对齐到同一球面高度；再次按 **`Home`** 解除锁定。
+4. **（可选）启用顶部状态浮窗**：双击 `Astro\Binaries\Win64\StartOverlay.vbs` 无黑框启动。建议将游戏显示模式设为 **「无边框窗口 / 窗口全屏」** 以避免被独占全屏遮挡；退出时右键右下角系统托盘图标 → **退出状态浮窗**。
+
+### 快捷键一览
+
+| 快捷键 | 功能 | 说明 |
+| :--- | :--- | :--- |
+| **`Insert`** | 开启 / 关闭球面整平 | 默认关闭；关闭时或处于挖土 / 堆土 / 喷漆模式时，自动放行原版地形逻辑 |
+| **`Home`** | 锁定 / 解锁基准海拔半径 `R` | 对准基准地面按一次锁定，松手续接或跨区施工零台阶对齐；再按解除 |
+| **`PageUp`** | 导出反射诊断日志 | 排错时使用，输出至 `ue4ss\Mods\SphericalFlatten\SphericalFlatten_dump.log` |
+| **`Ctrl + R`** | 热重载 Lua 脚本 | 需开启 `EnableHotReloadSystem = 1`，调试修改后无需重启游戏 |
+
+---
+
+## 联机使用说明
+
+本插件不修改 `.pak` 资源包与存档结构，完全走游戏原生体素与网络同步链路：
+
+- **仅房主安装，队友不装**：房主可正常使用球面整平，队友无需安装任何文件，即可实时看到同步后的平滑球面地形。
+- **房主与队友都需要使用**：需要操作球面整平的队友在自己本地同步安装 **UE4SS + 本插件** 即可。
+- **仅客机安装、房主未装**：由于同步走游戏原生 RPC，理论上客机侧可独立生效，但受房主版本与网络延迟影响较大，建议在正式存档前先建小存档自测。
+- **双端适配逻辑**：插件通过 `HasAuthority()` 自动识别身份——
+  - **单人 / 房主**：直接调用 `AstroGameState:DoDeformation`。
+  - **联机客机**：先在本地调用 `DoDeformation` 进行**实时预测渲染**（保证客机视角即时反馈），再通过 **30Hz 节流 + 重入防重发包保护** 同步至房主权威端。
+  - > **说明**：`v0.6.0` 的客机本地预测与节流逻辑刚完成修复，**尚待更多多人联机环境实测**；若客机出现回弹或同步异常，欢迎按下方日志要求反馈。
+
+---
+
+## 常见问题（FAQ）
+
+- **按 `Insert` 没有任何反应？**
+  1. 确认游戏已正常加载 UE4SS（检查 `Astro\Binaries\Win64\ue4ss\UE4SS.log` 是否随本次启动更新）。
+  2. 确认当前处于整平模式（`Ctrl`），非整平模式下插件不会接管笔刷。
+  3. 检查键盘是否处于 `Fn` 锁或输入法拦截状态。
+- **启动浮窗没显示，或进游戏后看不到？**
+  - 请将游戏画面设为 **无边框窗口 / 窗口全屏**；独占全屏模式下系统顶置窗口通常会被覆盖。
+- **换了星球或重进存档后海拔不对？**
+  - 插件已内置跨星球自动解锁与 100 米差值熔断；如遇异常，手动按一次 `Home` 解除锁定后重新贴地采样即可。
+
+---
+
+## 彻底卸载与还原纯净版
+
+先**完全退出游戏**，按需要删除对应文件即可：
+
+- **仅卸载本插件（保留 UE4SS）**：
+  - 删除 `Astro\Binaries\Win64\StartOverlay.vbs`
+  - 删除 `Astro\Binaries\Win64\ue4ss\Mods\SphericalFlatten\` 整个文件夹
+  - 若曾在 `ue4ss\Mods\mods.txt` 中手动添加条目，一并删除 `SphericalFlatten : 1`
+- **连同 UE4SS 彻底还原纯净原版**：
+  - 删除 `Astro\Binaries\Win64\dwmapi.dll`
+  - 删除 `Astro\Binaries\Win64\StartOverlay.vbs`
+  - 删除 `Astro\Binaries\Win64\ue4ss\` 整个文件夹
+
+---
+
+## 重要提示与问题反馈
+
+- **使用前请备份存档**：本插件不修改存档格式，卸载后无格式残留，但整平产生的地形改动会正常写入存档；使用任何运行时插件前仍建议先手动备份（Steam 版存档通常位于 `%LocalAppData%\Astro\Saved\SaveGames\`）。
+- **杀毒软件 / Windows Defender 误报说明**：
+  - `dwmapi.dll`（UE4SS 代理加载 DLL）和 `StartOverlay.vbs` / `overlay.ps1`（外部状态浮窗脚本）较容易触发 Windows Defender 或第三方杀软的启发式拦截。
+  - 本仓库中的全部 `.lua`、`.ps1`、`.vbs` 源码均以纯文本公开，无混淆、无联网逻辑，可直接打开审查；确认信任后按需加入白名单即可，不放心浮窗脚本也可直接不部署 `StartOverlay.vbs`。
+- **反馈 Bug 请附带日志**：如遇闪退或异常，提 Issue 时请注明游戏版本号、单机/联机身份，并附上以下日志：
+  - `Astro\Binaries\Win64\ue4ss\Mods\SphericalFlatten\SphericalFlatten.log`
+  - `Astro\Binaries\Win64\ue4ss\UE4SS.log`
+  - （如有反射报错）按 `PageUp` 后生成的 `SphericalFlatten_dump.log`
+
+---
+
+## 维护声明与开源协议
+
+- **维护声明**：本项目由 **AI 辅助开发**，源于个人自用需求，属于**个人自用、随缘维护**性质，不承诺永久跟进《Astroneer》后续大版本更新。如游戏更新后失效或你有改进方案，欢迎自行 **Fork** 或提交 **Pull Request**。
+- **开源协议**：基于 [MIT License](LICENSE) 开源发布。
+- **致谢**：感谢 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) 提供的 Unreal Engine 运行时脚本框架。

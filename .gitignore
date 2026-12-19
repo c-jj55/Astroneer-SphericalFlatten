@@ -1,0 +1,27 @@
+# Runtime logs, status files, dumps & caches
+*.log
+status.txt
+*.dmp
+*.tmp
+*.cache
+*.usmap
+*.jmap
+UE4SS_SDK/
+CXXHeaderDump/
+UHTHeaderDump/
+
+# Third-party binaries & local UE4SS installation files
+*.dll
+*.exe
+*.pdb
+*.zip
+*.7z
+UE4SS-settings.ini
+ue4ss/Mods/mods.txt
+ue4ss/UE4SS_SDK_Backends/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
