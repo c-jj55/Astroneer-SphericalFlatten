@@ -1,6 +1,6 @@
 # Astroneer - Spherical Flatten (`v0.6.0`)
 
-> **English Summary:** A lightweight **UE4SS Lua mod** for *Astroneer* that replaces the vanilla tangent-plane flattening brush with continuous **spherical (iso-radius) flattening** centered on the current planet. Lock a target altitude radius with `Home` and flatten across the planet seamlessly without slopes or steps. Supports both host and multiplayer clients (via local prediction + 30Hz throttled RPC), makes no edits to `.pak` assets or save formats, and includes an optional click-through external overlay (`StartOverlay.vbs`). Requires [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS/releases) (not bundled). Tested on Steam `1.47.12.0 Shipping` (UE 4.27) with `UE4SS v4.0.0`.
+> **English Summary:** A lightweight **UE4SS Lua mod** for *Astroneer* that replaces the vanilla tangent-plane flattening brush with continuous **spherical (iso-radius) flattening** centered on the current planet. Lock a target altitude radius with `Home` and flatten across the planet seamlessly without slopes or steps. Supports both host and multiplayer clients (via local prediction + 30Hz throttled RPC), makes no edits to `.pak` assets or save formats, and includes an optional helper installer (`Install.bat`) and click-through external overlay (`StartOverlay.vbs`). Requires [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled). Tested on Steam `1.47.12.0 Shipping` (UE 4.27) with `UE4SS v4.0.0`.
 
 <!-- 建议上线前放一张原版变斜 vs 本插件等高球面的对比图或短 GIF -->
 <!-- ![Demo](docs/demo.gif) -->
@@ -39,53 +39,63 @@
 
 ---
 
-## 前置依赖：安装与配置 RE-UE4SS
+## 安装步骤（两种方式任选其一）
 
-本仓库**不包含**任何 UE4SS 第三方二进制文件（如 `dwmapi.dll`、`UE4SS.dll`），请先从官方仓库下载：
+安装前请**完全退出游戏**（确认 `Astro.exe` 与 `Astro-Win64-Shipping.exe` 均已结束）。
 
-1. 前往 **RE-UE4SS 官方发布页**：<https://github.com/UE4SS-RE/RE-UE4SS/releases>
-2. 下载 **`UE4SS_v4.0.0.zip`**（不要下载 `zDEV-` 开发版）。
-3. 将压缩包中的 `dwmapi.dll` 和 `ue4ss\` 文件夹解压到游戏目录：
-   ```text
-   <Astroneer 安装目录>\Astro\Binaries\Win64\
-   ```
-   > 目录定位方式：在 Steam 库中右键 **ASTRONEER** → **管理** → **浏览本地文件**，再进入 `Astro\Binaries\Win64\`（目录下应能看到 `Astro-Win64-Shipping.exe`）。
+### 方式 A：手动 3 步安装（推荐，零脚本）
 
-### 必改配置项（`ue4ss\UE4SS-settings.ini`）
+1. **安装前置框架 RE-UE4SS `v4.0.0`**（本仓库不包含任何 UE4SS 第三方二进制文件）：
+   - 前往 **[RE-UE4SS v4.0.0 发布页](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0)**，下载 **`UE4SS_v4.0.0.zip`**（不要下载 `zDEV-` 开发版）。
+   - 将压缩包中的 `dwmapi.dll` 和 `ue4ss\` 文件夹解压到游戏目录：
+     ```text
+     <Astroneer 安装目录>\Astro\Binaries\Win64\
+     ```
+   - > 目录定位方式：在 Steam 库中右键 **ASTRONEER** → **管理** → **浏览本地文件**，再进入 `Astro\Binaries\Win64\`（目录下应能看到 `Astro-Win64-Shipping.exe`）。
 
-用记事本打开 `Astro\Binaries\Win64\ue4ss\UE4SS-settings.ini`，核对并修改以下 4 项（避免 UE 4.27 版《Astroneer》在启动或加载存档时崩溃）：
+2. **修改 2 行配置（避免 UE 4.27 闪退）**：
+   - 用记事本打开 `Astro\Binaries\Win64\ue4ss\UE4SS-settings.ini`，把 `[EngineVersionOverride]` 下的这两行补上：
+     ```ini
+     [EngineVersionOverride]
+     MajorVersion = 4
+     MinorVersion = 27
+     ```
+   - 其余配置保持默认即可（`v4.0.0` 默认已关闭 `bUseUObjectArrayCache`）。
 
-```ini
-[EngineVersionOverride]
-MajorVersion = 4
-MinorVersion = 27
+3. **放入本插件**：
+   - 前往本仓库 **[Releases 页面](https://github.com/c-jj55/Astroneer-SphericalFlatten/releases)** 下载最新发布的纯插件压缩包并解压。
+   - 将里面的 `ue4ss\` 文件夹（以及可选的 `StartOverlay.vbs`）复制合并到同一个 `Astro\Binaries\Win64\` 目录。
 
-[General]
-bUseUObjectArrayCache = false
-EnableHotReloadSystem = 1
+### 方式 B：一键辅助脚本（可选，免找目录 / 免手改配置）
+
+1. 前往 **[RE-UE4SS v4.0.0 发布页](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0)** 下载 **`UE4SS_v4.0.0.zip`**（不要下载 `zDEV-` 开发版），**不用手动解压**，直接放到本插件解压后的文件夹里（若此前已装过 UE4SS 可跳过）。
+2. 双击本插件文件夹里的 **`Install.bat`**，按提示回车确认即可：
+   - 自动定位 Steam 游戏目录（找不到时支持直接拖入文件夹路径）；
+   - 自动解压同目录下的 `UE4SS_v4.0.0.zip`（如已存在 `UE4SS-settings.ini` 会跳过覆盖）；
+   - 仅精准写入 `MajorVersion = 4` 与 `MinorVersion = 27`（保留其余设置，首次修改自动备份为 `UE4SS-settings.ini.bak`）；
+   - 复制本插件，并询问是否同时安装可选状态浮窗 `StartOverlay.vbs`。
+
+> `Install.bat` 与 `Install.ps1` 为纯明文开源脚本，无任何联网行为。若杀软拦截或你不放心脚本，直接改用**方式 A** 手动解压即可。
+
+<details>
+<summary>点击核对安装完成后的目录结构（可选）</summary>
+
+```text
+Astro\Binaries\Win64\
+├── dwmapi.dll
+├── StartOverlay.vbs                （可选，不需要浮窗可不放）
+└── ue4ss\
+    └── Mods\
+        └── SphericalFlatten\
+            ├── enabled.txt
+            ├── overlay.ps1         （浮窗脚本，随 StartOverlay.vbs 使用）
+            └── Scripts\
+                └── main.lua
 ```
 
----
+> 插件自带 `enabled.txt`，UE4SS 会自动加载。若你习惯统一用 `ue4ss\Mods\mods.txt` 管理，也可在其中追加一行 `SphericalFlatten : 1`。
 
-## 安装步骤
-
-1. **完全退出游戏**（确认 `Astro.exe` 与 `Astro-Win64-Shipping.exe` 均已结束）。
-2. 先完成上一节的 **RE-UE4SS `v4.0.0`** 安装与配置。
-3. 前往本仓库右侧的 **Releases** 页面下载最新发布的纯插件压缩包并解压，将里面的 `ue4ss\` 文件夹（以及可选的 `StartOverlay.vbs`）复制合并到 `<Astroneer 安装目录>\Astro\Binaries\Win64\`。
-4. 合并完成后，目录结构应如下所示：
-   ```text
-   Astro\Binaries\Win64\
-   ├── dwmapi.dll
-   ├── StartOverlay.vbs                （可选，不需要浮窗可不放）
-   └── ue4ss\
-       └── Mods\
-           └── SphericalFlatten\
-               ├── enabled.txt
-               ├── overlay.ps1         （浮窗脚本，随 StartOverlay.vbs 使用）
-               └── Scripts\
-                   └── main.lua
-   ```
-   > 插件自带 `enabled.txt`，UE4SS 会自动加载。若你习惯统一用 `ue4ss\Mods\mods.txt` 管理，也可在其中追加一行 `SphericalFlatten : 1`。
+</details>
 
 ---
 
@@ -105,7 +115,7 @@ EnableHotReloadSystem = 1
 | **`Insert`** | 开启 / 关闭球面整平 | 默认关闭；关闭时或处于挖土 / 堆土 / 喷漆模式时，自动放行原版地形逻辑 |
 | **`Home`** | 锁定 / 解锁基准海拔半径 `R` | 对准基准地面按一次锁定，松手续接或跨区施工零台阶对齐；再按解除 |
 | **`PageUp`** | 导出反射诊断日志 | 排错时使用，输出至 `ue4ss\Mods\SphericalFlatten\SphericalFlatten_dump.log` |
-| **`Ctrl + R`** | 热重载 Lua 脚本 | 需开启 `EnableHotReloadSystem = 1`，调试修改后无需重启游戏 |
+| **`Ctrl + R`** | 热重载 Lua 脚本 | 开发者调试用（需手动在 `UE4SS-settings.ini` 中开启 `EnableHotReloadSystem = 1`，普通玩家无需修改） |
 
 ---
 
@@ -155,8 +165,8 @@ EnableHotReloadSystem = 1
 
 - **使用前请备份存档**：本插件不修改存档格式，卸载后无格式残留，但整平产生的地形改动会正常写入存档；使用任何运行时插件前仍建议先手动备份（Steam 版存档通常位于 `%LocalAppData%\Astro\Saved\SaveGames\`）。
 - **杀毒软件 / Windows Defender 误报说明**：
-  - `dwmapi.dll`（UE4SS 代理加载 DLL）和 `StartOverlay.vbs` / `overlay.ps1`（外部状态浮窗脚本）较容易触发 Windows Defender 或第三方杀软的启发式拦截。
-  - 本仓库中的全部 `.lua`、`.ps1`、`.vbs` 源码均以纯文本公开，无混淆、无联网逻辑，可直接打开审查；确认信任后按需加入白名单即可，不放心浮窗脚本也可直接不部署 `StartOverlay.vbs`。
+  - `dwmapi.dll`（UE4SS 代理加载 DLL）、`Install.bat` / `Install.ps1`（可选辅助安装脚本）以及 `StartOverlay.vbs` / `overlay.ps1`（可选状态浮窗脚本）较容易触发 Windows Defender 或第三方杀软的启发式拦截。
+  - 本仓库中的全部 `.lua`、`.ps1`、`.bat`、`.vbs` 源码均以纯文本公开，无混淆、无联网逻辑，可直接打开审查；确认信任后按需加入白名单即可，不放心脚本也可直接使用方式 A 手动安装并省略 `StartOverlay.vbs`。
 - **反馈 Bug 请附带日志**：如遇闪退或异常，提 Issue 时请注明游戏版本号、单机/联机身份，并附上以下日志：
   - `Astro\Binaries\Win64\ue4ss\Mods\SphericalFlatten\SphericalFlatten.log`
   - `Astro\Binaries\Win64\ue4ss\UE4SS.log`
