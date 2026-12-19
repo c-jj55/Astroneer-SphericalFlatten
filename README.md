@@ -2,8 +2,21 @@
 
 > **English Summary:** A lightweight **UE4SS Lua mod** for *Astroneer* that replaces the vanilla tangent-plane flattening brush with continuous **spherical (iso-radius) flattening** centered on the current planet. Lock a target altitude radius with `Home` and flatten across the planet seamlessly without slopes or steps. Supports both host and multiplayer clients (via local prediction + 30Hz throttled RPC), makes no edits to `.pak` assets or save formats, and includes an optional helper installer (`Install.bat`) and click-through external overlay (`StartOverlay.vbs`). Requires [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled). Tested on Steam `1.47.12.0 Shipping` (UE 4.27) with `UE4SS v4.0.0`.
 
-<!-- 建议上线前放一张原版变斜 vs 本插件等高球面的对比图或短 GIF -->
-<!-- ![Demo](docs/demo.gif) -->
+## 效果展示
+
+### 大面积等高球面基地实拍（含顶部状态浮窗）
+
+![大面积等高球面整平基地实景](docs/showcase.jpg)
+
+> 锁定基准海拔 `R = 1200.18 m` 后大范围连续铺平的基地广场：地面顺着星球自然曲率延展，零起坡、零台阶，顶部为可选外置状态浮窗。
+
+### 原版切面整平 vs 球面整平对比（2× 加速）
+
+<p align="center">
+  <img src="docs/demo.gif" width="420" alt="原版切面整平 vs 球面整平对比演示">
+</p>
+
+> 前半段为原版整平（沿切面越铺越高形成斜坡），按下 `Insert` 开启球面整平并锁定海拔后，后半段贴合星球球面平整铺开。
 
 ---
 
