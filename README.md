@@ -1,4 +1,4 @@
-# Astroneer - Spherical Flatten (`v0.6.1`)
+# Astroneer - Spherical Flatten (`v0.6.2`)
 
 > **English Summary:** A lightweight **UE4SS Lua mod** for *Astroneer* that replaces the vanilla tangent-plane flattening brush with continuous **spherical (iso-radius) flattening** centered on the current planet. Lock a target altitude radius with `Home` and flatten across the planet seamlessly without slopes or steps. Supports both host and multiplayer clients (via local prediction + 30Hz throttled RPC), makes no edits to `.pak` assets or save formats, and includes an optional helper installer (`Install.bat`) and click-through external overlay (`StartOverlay.vbs`). Requires [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled). Tested on Steam `1.47.12.0 Shipping` (UE 4.27) with `UE4SS v4.0.0`.
 
@@ -47,7 +47,7 @@
 | 游戏平台与版本 | **Steam `1.47.12.0 Shipping`**（Unreal Engine `4.27`） |
 | 运行框架 | **RE-UE4SS `v4.0.0`** |
 | 测试覆盖范围 | **仅在作者本人与朋友的两台 Windows Steam 电脑上运行测试过**，未在其他硬件、系统或环境做广泛兼容性测试 |
-| 联机实测状态 | 房主端已实测可用；`v0.6.1` 客机本地预测 + 30Hz 节流同步逻辑尚待更多联机实测 |
+| 联机实测状态 | 房主端已实测可用；`v0.6.2` 客机本地预测 + 30Hz 节流同步逻辑尚待更多联机实测 |
 | 其他游戏版本 / XGP（Microsoft Store）版 | **未测试**（不保证兼容） |
 
 ---
@@ -106,7 +106,7 @@ Astro\Binaries\Win64\
                 └── main.lua
 ```
 
-> 插件自带 `enabled.txt`，UE4SS 会自动识别加载，无需再修改 `ue4ss\Mods\mods.txt`（若习惯统一用 `mods.txt` 管理，请先删除 `enabled.txt`，避免热重载时重复加载）。
+> 插件自带 `enabled.txt`，UE4SS 会自动识别加载，无需再手动修改 `ue4ss\Mods\mods.txt`。
 
 </details>
 
@@ -142,7 +142,7 @@ Astro\Binaries\Win64\
 - **双端适配逻辑**：插件通过 `HasAuthority()` 自动识别身份——
   - **单人 / 房主**：直接调用 `AstroGameState:DoDeformation`。
   - **联机客机**：先在本地调用 `DoDeformation` 进行**实时预测渲染**（保证客机视角即时反馈），再通过 **30Hz 节流 + 重入防重发包保护** 同步至房主权威端。
-  - > **说明**：`v0.6.1` 的客机本地预测与节流逻辑刚完成修复，**尚待更多多人联机环境实测**；若客机出现回弹或同步异常，欢迎按下方日志要求反馈。
+  - > **说明**：`v0.6.2` 的客机本地预测与节流逻辑刚完成修复，**尚待更多多人联机环境实测**；若客机出现回弹或同步异常，欢迎按下方日志要求反馈。
 
 ---
 
@@ -161,9 +161,8 @@ Astro\Binaries\Win64\
   - **其他 UE4SS 脚本 / 蓝图 Mod**：大多兼容（`Install.bat` 不会覆盖原有 `UE4SS-settings.ini` 与 `mods.txt`；仅需留意其他 Mod 是否同样占用了 `Insert` / `Home` / `PageUp` 热键）。
   - **同类地形枪 / 整平功能修改器**（其他接管 `DeformTool` 的 Mod 或修改器中的地形刷选项）：会争抢地形参数导致冲突，请勿同时开启。
   - **同名 `dwmapi.dll` 注入工具**（如部分 ReShade / 代理加载器）：存在代理 DLL 文件名冲突。
-- **长时间游玩（尤其是联机房主连续玩数小时）偶发闪退怎么降低概率？**
-  - `v0.6.1` 已移除全局 `NotifyOnNewObject` 监听、精简冗余 Hook 并将热路径改为 `O(1)` 缓存直读。
-  - 若你**未安装其他依赖蓝图或控制台的 UE4SS Mod**（仅使用本插件），可在完全退出游戏后打开 `ue4ss\Mods\mods.txt`，将本插件用不到的自带工具 `CheatManagerEnablerMod`、`ConsoleCommandsMod`、`ConsoleEnablerMod`、`BPML_GenericFunctions`、`BPModLoaderMod` 改为 `0`（**保留 `Keybinds : 1` 勿关**，快捷键依赖它），并在 `ue4ss\UE4SS-settings.ini` 中将 `HookProcessLocalScriptFunction` 设为 `0`，可进一步减少 UE4SS 底层全局拦截开销。
+- **长时间游玩（尤其是联机房主连续玩数小时）偶发闪退怎么办？**
+  - 使用 UE4SS 在 UE 4.27 长时联机房主场景下偶有底层崩溃（原版长时间联机本身也可能偶发）。`v0.6.2` 已精简冗余 Hook 并优化热路径缓存；日常游玩建议经常上下载具或进入庇护所触发自动保存，并定期备份存档。
 
 ---
 
@@ -185,6 +184,7 @@ Astro\Binaries\Win64\
 ## 重要提示与问题反馈
 
 - **使用前请备份存档**：本插件不修改存档格式，卸载后无格式残留，但整平产生的地形改动会正常写入存档；使用任何运行时插件前仍建议先手动备份（Steam 版存档通常位于 `%LocalAppData%\Astro\Saved\SaveGames\`）。
+- **土壤罐说明**：当前版本球面整平直接调用底层体素变形接口，暂不消耗也不产出背包土壤罐中的土壤。
 - **杀毒软件 / Windows Defender 误报说明**：
   - `dwmapi.dll`（UE4SS 代理加载 DLL）、`Install.bat` / `Install.ps1`（可选辅助安装脚本）以及 `StartOverlay.vbs` / `overlay.ps1`（可选状态浮窗脚本）较容易触发 Windows Defender 或第三方杀软的启发式拦截。
   - 本仓库中的全部 `.lua`、`.ps1`、`.bat`、`.vbs` 源码均以纯文本公开，无混淆、无联网逻辑，可直接打开审查；确认信任后按需加入白名单即可，不放心脚本也可直接使用方式 A 手动安装并省略 `StartOverlay.vbs`。
@@ -195,8 +195,11 @@ Astro\Binaries\Win64\
 
 ---
 
-## 维护声明与开源协议
+## 贡献者、维护声明与开源协议
 
+- **贡献者（Contributors）**：
+  - 作者：[@c-jj55](https://github.com/c-jj55)
+  - AI 协作开发：**Antigravity & Gemini**（逆向分析、双端同步架构、脚本与文档编写）
 - **维护声明**：本项目由 **AI 辅助开发**，源于个人自用需求，属于**个人自用、随缘维护**性质，不承诺永久跟进《Astroneer》后续大版本更新。如游戏更新后失效或你有改进方案，欢迎自行 **Fork** 或提交 **Pull Request**。
 - **开源协议**：基于 [MIT License](LICENSE) 开源发布。
 - **致谢**：感谢 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) 提供的 Unreal Engine 运行时脚本框架。

@@ -63,8 +63,8 @@ function Find-AstroneerWin64Dir {
         if (Test-Path -LiteralPath $vdfPath) {
             try {
                 $vdfText = [System.IO.File]::ReadAllText($vdfPath, [System.Text.Encoding]::UTF8)
-                $matches = [regex]::Matches($vdfText, '"path"\s+"([^"]+)"')
-                foreach ($m in $matches) {
+                $vdfMatches = [regex]::Matches($vdfText, '"path"\s+"([^"]+)"')
+                foreach ($m in $vdfMatches) {
                     $lib = ($m.Groups[1].Value -replace '\\\\', '\' -replace '/', '\').TrimEnd('\')
                     if (-not [string]::IsNullOrWhiteSpace($lib) -and (Test-Path -LiteralPath $lib)) {
                         $exists = $false
@@ -308,10 +308,30 @@ Write-Host "[1/4] 目标游戏目录：$targetBinDir" -ForegroundColor Green
 
 # 4. 检测 UE4SS 就位，必要时解压脚本同目录下的本地 UE4SS 压缩包
 $dwmapiPath = Join-Path $targetBinDir 'dwmapi.dll'
+$ue4ssDirPath = Join-Path $targetBinDir 'ue4ss'
 $iniPath = Join-Path $targetBinDir 'ue4ss\UE4SS-settings.ini'
 $ue4ssStatus = '已存在，跳过解压'
 
 if (-not (Test-Path -LiteralPath $dwmapiPath) -or -not (Test-Path -LiteralPath $iniPath)) {
+    # 防止静默覆盖其他注入工具（如 ReShade / 代理加载器）自带的 dwmapi.dll
+    $hasExistingForeignDll = (Test-Path -LiteralPath $dwmapiPath) -and (-not (Test-Path -LiteralPath $ue4ssDirPath))
+    if ($hasExistingForeignDll) {
+        if ($NonInteractive) {
+            Write-Host "[错误] 检测到目录中已存在非 UE4SS 的 dwmapi.dll（可能为 ReShade 等其他注入工具），为避免破坏原有工具已拒绝覆盖。" -ForegroundColor Red
+            exit 1
+        }
+        Write-Host ''
+        Write-Host '[警告] 检测到目录中已存在 dwmapi.dll，但不存在 ue4ss\ 文件夹！' -ForegroundColor Yellow
+        Write-Host '该文件可能属于 ReShade 或其他注入工具，直接覆盖会导致原有工具失效。' -ForegroundColor Yellow
+        $owAns = Read-Host '是否将其备份为 dwmapi.dll.bak 并继续安装 RE-UE4SS？[y/N]'
+        if ($owAns.Trim() -notmatch '^(y|yes)$') {
+            Write-Host '已取消操作，未改动原有 dwmapi.dll。' -ForegroundColor Gray
+            exit 1
+        }
+        Copy-Item -LiteralPath $dwmapiPath -Destination "$dwmapiPath.bak" -Force
+        Write-Host '已备份原文件为 dwmapi.dll.bak。' -ForegroundColor Green
+    }
+
     $zipCandidates = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'UE4SS_v*.zip' -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -notlike 'zDEV-*' } |
         Sort-Object @{ Expression = { if ($_.Name -ieq 'UE4SS_v4.0.0.zip') { 0 } else { 1 } } }, Name)

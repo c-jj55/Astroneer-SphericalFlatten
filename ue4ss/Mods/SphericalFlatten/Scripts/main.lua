@@ -1,15 +1,15 @@
 -- SphericalFlatten: 《Astroneer（异星探险家）》连续等高球面整平插件
 -- 目标版本: 1.47.12.0 Shipping (UE 4.27) / UE4SS v4.0.0
--- 运行方式: 仅房主本地加载，朋友零安装，不修改游戏资源包与存档格式。
+-- 运行方式: 支持单人 / 联机房主 / 联机客机本地加载（仅房主安装时队友零安装亦可见同步地形），不修改游戏资源包与存档格式。
 --
 -- 热键:
 --   Insert (INS)  开关连续等高球面整平（默认关闭）
 --   Home          锁定/解锁当前基准海拔半径 R
 --   PageUp        导出 DeformTool / AstroPlayerController / SolarBody / DeformationParamsT2 反射诊断日志
---   Ctrl+R  UE4SS 热重载 Lua 脚本（已开启 EnableHotReloadSystem = 1）
+--   Ctrl+R        UE4SS 热重载 Lua 脚本（需在 UE4SS-settings.ini 开启 EnableHotReloadSystem = 1）
 
 local MOD_NAME = "SphericalFlatten"
-local MOD_VERSION = "0.6.1"
+local MOD_VERSION = "0.6.2"
 
 -- 客机联机 RPC 节流间隔（约 30Hz）、跨星球安全熔断阈值（100m = 10000cm）与日志轮转阈值（512KB）
 local CLIENT_SUBMIT_INTERVAL = 0.033
@@ -65,11 +65,12 @@ local State = {
     lastAimClock = 0,          -- 最近目标点时间戳
     lastPlanetCenter = nil,        -- 最近缓存的球心 {X, Y, Z}
     lastPlanetName = nil,          -- 最近所在星球名称
-    lockedPlanetName = nil,        -- 锁定基准海拔时所在的星球名称（防跨星球误用旧半径）
+    lastPlanetScanClock = -10,     -- GetPlanetCenter 兜底 FindAllOf 冷却时间戳（0.5s）
     inSelfDeformCall = false,      -- 主动调用 DoDeformation / ServerDoDeformation 重入守卫
     sawServerRpcInThisCall = false, -- 客机预测时检测游戏内部是否已自动发送 ServerDoDeformation
     lastClientSubmitClock = 0,     -- 客机 30Hz 节流时间戳
     lastFuseWarnClock = 0,         -- 100m 熔断警告限频时间戳
+    lastErrorLogClock = -10,       -- 主动变形失败日志限频时间戳（2.0s）
     dumpedToolHitOnce = false,     -- 是否已经打印过一次 toolHit (FHitResult) 实际字段
     cachedPC = nil,                -- O(1) 缓存的本地 PlayerController（每次使用前 IsValid 校验）
     cachedGameState = nil,         -- O(1) 缓存的 AstroGameState（每次使用前 IsValid 校验）
@@ -251,7 +252,7 @@ local function UnwrapParam(p)
     return p
 end
 
--- 仅判断房主本地玩家控制器，防止联机误改朋友发来的地形操作
+-- 仅判断当前客户端本地玩家控制器，防止联机误改队友地形操作
 local function IsLocalController(pc)
     if not IsValidUObject(pc) then return false end
     local ok, isLocal = pcall(function()
@@ -329,13 +330,26 @@ local function GetLocalDeformTool(pc)
             return tool
         end
     end
+    -- 兜底扫描时必须校验归属当前本地玩家，绝不误拿联机队友的 DeformTool
+    local pcName = IsValidUObject(pc) and SafeGetFullName(pc) or nil
+    local pawnName = IsValidUObject(pawn) and SafeGetFullName(pawn) or nil
     local okFind, tools = pcall(FindAllOf, "DeformTool")
     if okFind and tools then
         for _, t in ipairs(tools) do
             if IsValidUObject(t) then
                 local name = SafeGetFullName(t)
                 if not name:find("Default__") then
-                    return t
+                    local matched = false
+                    pcall(function()
+                        if pcName and IsValidUObject(t.OwningController) and SafeGetFullName(t.OwningController) == pcName then
+                            matched = true
+                        elseif pawnName and IsValidUObject(t.OwningCharacter) and SafeGetFullName(t.OwningCharacter) == pawnName then
+                            matched = true
+                        end
+                    end)
+                    if matched then
+                        return t
+                    end
                 end
             end
         end
@@ -381,7 +395,6 @@ local function HandlePlanetChange(newPlanetName, newCenter)
         if State.radiusLocked then
             State.radiusLocked = false
             State.lockedRadius = nil
-            State.lockedPlanetName = nil
             Log("跨星球安全保护: 已自动解除旧星球基准海拔锁定",
                 "Planet changed -> auto unlocked altitude")
             if WriteStatusFile then
@@ -415,7 +428,13 @@ local function GetPlanetCenter(refPos, pc)
         end
     end
 
-    -- 优先级 2：遍历 AstroPlanet / SolarBody 挑选距离参考点最近的球体
+    -- 优先级 2：遍历 AstroPlanet / SolarBody 挑选距离参考点最近的球体（加 0.5s 冷却限频避免每帧全表扫描）
+    local now = os.clock()
+    if (now - State.lastPlanetScanClock) < 0.5 then
+        return State.lastPlanetCenter, State.lastPlanetName
+    end
+    State.lastPlanetScanClock = now
+
     local bestCenter, bestDist, bestName = nil, math.huge, nil
     for _, clsName in ipairs({ "AstroPlanet", "SolarBody" }) do
         local okList, list = pcall(FindAllOf, clsName)
@@ -705,7 +724,6 @@ local function NotifyGameStateObserved(gs)
     if changed then
         State.radiusLocked = false
         State.lockedRadius = nil
-        State.lockedPlanetName = nil
         State.strokeRadius = nil
         State.lastPlanetCenter = nil
         State.lastPlanetName = nil
@@ -875,19 +893,16 @@ local function SetupHooks()
         end
     )
 
-    -- 2. 笔划结束（仅响应本地地形枪，避免联机队友松手误重置房主笔划）
+    -- 2. 笔划结束（仅在明确匹配当前客户端本地地形枪时重置 strokeRadius，避免联机队友松手误重置）
     TryRegisterHook("ServerEndDeforming", "/Script/Astro.DeformTool:ServerEndDeforming",
         function(Context)
             pcall(function()
                 if State.radiusLocked or State.strokeRadius == nil then return end
                 local ctxTool = UnwrapParam(Context)
                 local localTool = GetLocalDeformTool(State.cachedPC)
-                if IsValidUObject(ctxTool) and IsValidUObject(localTool) then
-                    if SafeGetFullName(ctxTool) ~= SafeGetFullName(localTool) then
-                        return
-                    end
+                if IsValidUObject(ctxTool) and IsValidUObject(localTool) and SafeGetFullName(ctxTool) == SafeGetFullName(localTool) then
+                    State.strokeRadius = nil
                 end
-                State.strokeRadius = nil
             end)
         end
     )
@@ -902,7 +917,7 @@ local function SetupHooks()
 
                 local controller = UnwrapParam(ControllerParam)
                 if IsValidUObject(controller) then
-                    -- 仅对房主本地玩家生效，绝不干扰联机队友
+                    -- 仅对当前客户端本地玩家生效，绝不干扰联机队友
                     if not IsLocalController(controller) then return end
                 else
                     controller = GetLocalPlayerController()
@@ -1112,8 +1127,10 @@ local function SetupHooks()
                             -- 未满 33ms 节流间隔：继续屏蔽原版歪斜提交，等待累积后一次发包
                             return
                         end
-                        if isNewStroke or accDt > 0.08 then
-                            dt = (isNewStroke and accDt > 0.08) and 0.033 or 0.08
+                        if isNewStroke then
+                            dt = 0.033
+                        elseif accDt > 0.08 then
+                            dt = 0.08
                         elseif accDt < 0.016 then
                             dt = 0.016
                         else
@@ -1190,26 +1207,33 @@ local function SetupHooks()
                         errCall = "wrap:" .. tostring(errWrap)
                     end
 
-                    if State.activeDeformLogCount < 10 or not okCall then
+                    if okCall then
                         if State.activeDeformLogCount < 10 then
                             State.activeDeformLogCount = State.activeDeformLogCount + 1
-                        elseif State.activeDeformLogCount == 10 then
-                            State.activeDeformLogCount = 11
-                        else
-                            return
+                            local opName = DEFORM_TYPE_NAMES[opNum] or tostring(opNum)
+                            Log(string.format(
+                                "主动 %s #%d [%s] ok=%s(L:%s R:%s) suppress=%s(%s) | d=%.2f->R=%.2f dt=%.3f s=%.1f i=%.2f h=%d seq=%s | pos=%s n=%s | tool(%s/%s) hit(%s/%s)",
+                                callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
+                                tostring(okSuppress), tostring(errSuppress),
+                                d, targetR, dt, scale, intensity, hardness, tostring(deformParams.SequenceNumber),
+                                FormatVec(newPos), FormatVec(newNormal),
+                                tostring(okToolL), tostring(okToolN),
+                                tostring(okHitIP), tostring(okHitIN)
+                            ), string.format(
+                                "%s #%d [%s] ok=%s(L:%s R:%s) dt=%.3f",
+                                callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk), dt
+                            ))
                         end
+                    elseif (now - State.lastErrorLogClock) >= 2.0 then
+                        State.lastErrorLogClock = now
                         local opName = DEFORM_TYPE_NAMES[opNum] or tostring(opNum)
                         Log(string.format(
-                            "主动 %s #%d [%s] ok=%s(L:%s R:%s) err=%s suppress=%s(%s) | d=%.2f->R=%.2f dt=%.3f s=%.1f i=%.2f h=%d seq=%s | pos=%s n=%s | tool(%s/%s) hit(%s/%s)",
-                            callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk), tostring(errCall),
-                            tostring(okSuppress), tostring(errSuppress),
-                            d, targetR, dt, scale, intensity, hardness, tostring(deformParams.SequenceNumber),
-                            FormatVec(newPos), FormatVec(newNormal),
-                            tostring(okToolL), tostring(okToolN),
-                            tostring(okHitIP), tostring(okHitIN)
+                            "主动变形失败 %s [%s] err=%s (L:%s R:%s) | d=%.2f->R=%.2f dt=%.3f seq=%s",
+                            callPath, opName, tostring(errCall), tostring(localOk), tostring(rpcOk),
+                            d, targetR, dt, tostring(deformParams.SequenceNumber)
                         ), string.format(
-                            "%s #%d [%s] ok=%s(L:%s R:%s) dt=%.3f",
-                            callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk), dt
+                            "FAIL %s [%s] err=%s",
+                            callPath, opName, tostring(errCall)
                         ))
                     end
                 end
@@ -1272,7 +1296,6 @@ local function ToggleRadiusLock()
         if State.radiusLocked then
             State.radiusLocked = false
             State.lockedRadius = nil
-            State.lockedPlanetName = nil
             State.strokeRadius = nil
             Log("基准海拔锁定已【解除】(Home)，下次整平将自动取落笔点海拔",
                 "Altitude Lock: UNLOCKED (Home)")
@@ -1307,7 +1330,6 @@ local function ToggleRadiusLock()
 
         State.radiusLocked = true
         State.lockedRadius = r
-        State.lockedPlanetName = planetName
         State.strokeRadius = r
         Log(string.format(
             "基准海拔已【锁定】(Home) R = %.2f (cm) | 来源=%s | 采样点=%s | 星球=%s | 球心=%s",
@@ -1337,7 +1359,7 @@ WriteStatusFile("插件已加载（v" .. MOD_VERSION .. "），按 Insert 开启
 
 SetupHooks()
 
--- 注册热键（使用 Keybinds/Scripts/main.lua 定义的全局 Key 枚举）
+-- 注册热键（Key 为 UE4SS C++ 内置全局枚举）
 pcall(RegisterKeyBind, Key.INS, ToggleEnabled)
 pcall(RegisterKeyBind, Key.HOME, ToggleRadiusLock)
 pcall(RegisterKeyBind, Key.PAGE_UP, TriggerReflectionDump)
