@@ -9,12 +9,32 @@
 --   Ctrl+R        UE4SS 热重载 Lua 脚本（需在 UE4SS-settings.ini 开启 EnableHotReloadSystem = 1）
 
 local MOD_NAME = "SphericalFlatten"
-local MOD_VERSION = "0.6.2"
+local MOD_VERSION = "0.7.0"
 
 -- 客机联机 RPC 节流间隔（约 30Hz）、跨星球安全熔断阈值（100m = 10000cm）与日志轮转阈值（512KB）
 local CLIENT_SUBMIT_INTERVAL = 0.033
 local MAX_ALTITUDE_DELTA_CM = 10000.0
 local MAX_LOG_SIZE_BYTES = 512 * 1024
+
+-- 从 Astro-Win64-Shipping.exe 静态提取确认的官方 EAstroColor 枚举值
+local ASTRO_COLOR = {
+    AstroBlue    = 3,
+    SilverGray   = 9,
+    GoldenYellow = 10,
+    AlertRed     = 11,
+    GoGreen      = 12,
+    SafetyOrange = 14,
+    OxygenBlue   = 15,
+}
+
+-- 从 Astro-Win64-Shipping.exe 提取的官方原生 UI Wwise 音效事件名
+local ASTRO_SOUND = {
+    Enable  = "play_ui_compass_open",
+    Disable = "play_ui_compass_close",
+    Lock    = "play_ui_compass_nav_add",
+    Unlock  = "play_ui_compass_nav_remove",
+    Alert   = "play_sym_failed",
+}
 
 -- 顶部单次加载 UEHelpers，避免热路径反复 require
 local UEHelpers = nil
@@ -25,8 +45,8 @@ do
     end
 end
 
--- 前向声明（供 GetPlanetCenter 在切换星球时安全更新状态文件）
-local WriteStatusFile
+-- 前向声明（供 GetPlanetCenter / HandlePlanetChange 在切换星球时安全更新提示）
+local ShowNativeToast
 
 -- 动态定位 Mod 根目录，确保日志文件稳定落在 ue4ss/Mods/SphericalFlatten/ 下
 local function ResolveModDir()
@@ -52,7 +72,6 @@ end
 local MOD_DIR = ResolveModDir()
 local LOG_PATH = MOD_DIR .. "SphericalFlatten.log"
 local DUMP_PATH = MOD_DIR .. "SphericalFlatten_dump.log"
-local STATUS_PATH = MOD_DIR .. "status.txt"
 
 -- 全局状态（使用表收拢，便于热重载时清晰重置）
 local State = {
@@ -84,6 +103,10 @@ local State = {
     activeDeformLogCount = 0,      -- 调试计数：记录前 10 次主动 DoDeformation 调用详情
     lastKeyClock = {},             -- 热键防抖时间戳表（250ms）
     hooksRegistered = {},          -- 已成功注册的 Hook 映射表
+    toastStatics = nil,            -- 缓存 /Script/Astro.Default__AstroNotificationStatics
+    toastDbProbed = false,         -- 是否已探查过 AstroNotificationDatabase 图标
+    toastDefaultIcon = nil,        -- 从通知数据库借用的现成合法图标 UObject（可选）
+    toastLogCount = 0,             -- 调试计数：记录前 10 次原生 Toast 发送状态
 }
 
 -- 从可执行文件静态提取确认的 EDeformType 枚举值
@@ -397,8 +420,8 @@ local function HandlePlanetChange(newPlanetName, newCenter)
             State.lockedRadius = nil
             Log("跨星球安全保护: 已自动解除旧星球基准海拔锁定",
                 "Planet changed -> auto unlocked altitude")
-            if WriteStatusFile then
-                WriteStatusFile("检测到切换星球，已自动解除旧海拔锁定")
+            if ShowNativeToast then
+                ShowNativeToast("跨星球自动解锁", "已切换星球，旧海拔锁定已解除", ASTRO_COLOR.GoldenYellow, ASTRO_SOUND.Unlock)
             end
         end
     end
@@ -734,7 +757,6 @@ local function NotifyGameStateObserved(gs)
         State.cachedPC = nil
         Log("检测到新 GameState，已重置星球缓存与海拔锁定状态",
             "New GameState -> reset planet & altitude lock")
-        WriteStatusFile("新存档已就绪，已重置旧海拔锁定")
     end
 end
 
@@ -855,32 +877,180 @@ local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos,
 end
 
 -- ============================================================
--- v0.5.1 零侵入状态文件落盘（供外部鼠标穿透状态浮窗 overlay.ps1 实时读取）
--- 注意：v0.5.0 曾尝试调用 ClientEnqueueNotification 原生 Toast 导致 C++ 空指针闪退，
---       现已彻底移除所有游戏 UI RPC 调用，保证 100% 稳定不崩溃。
+-- v0.7.0 游戏内官方原生 Toast 通知与 UI 音效
+-- 说明：优先调用 AstroNotificationStatics:PresentBiomeToastNotification（单槽即时顶替、
+--       不排队、无冷却、与游戏普通 Toast 隔离），极端情况下回退 PresentToastNotification。
+--       仅纯本地调用（不走网络 RPC），单机/房主/客机均可直接显示。
 -- ============================================================
-WriteStatusFile = function(eventText)
-    local radiusM = ""
-    if State.radiusLocked and State.lockedRadius and State.lockedRadius > 1.0 then
-        radiusM = string.format("%.2f", State.lockedRadius / 100.0)
+local function MakeFText(str)
+    local textStr = tostring(str or "")
+    -- 1. 优先尝试 UE4SS 全局 FText(string) 构造器
+    if type(FText) == "function" then
+        local okFt, ft = pcall(FText, textStr)
+        if okFt and ft ~= nil then
+            return ft, "global_FText"
+        end
     end
-    local cleanEvent = tostring(eventText or ""):gsub("[\r\n]+", " ")
-    local content = table.concat({
-        "version=" .. MOD_VERSION,
-        "enabled=" .. (State.enabled and "1" or "0"),
-        "locked=" .. (State.radiusLocked and "1" or "0"),
-        "radius_m=" .. radiusM,
-        "event=" .. cleanEvent,
-        "ts=" .. os.date("%Y-%m-%d %H:%M:%S"),
-    }, "\n") .. "\n"
+    -- 2. 回退尝试 KismetTextLibrary:Conv_StringToText(string)
+    local okK, ftK = pcall(function()
+        local lib = StaticFindObject("/Script/Engine.Default__KismetTextLibrary")
+        if IsValidUObject(lib) and lib.Conv_StringToText then
+            return lib:Conv_StringToText(textStr)
+        end
+        return nil
+    end)
+    if okK and ftK ~= nil then
+        return ftK, "KismetTextLibrary"
+    end
+    -- 绝不传裸 string 冒险
+    return nil, "unavailable"
+end
+
+local function IsBadToastIconName(name)
+    if not name then return true end
+    local lower = name:lower()
+    return lower:find("oxygen") ~= nil
+        or lower:find("suffocat") ~= nil
+        or lower:find("nopower") ~= nil
+        or lower:find("no_power") ~= nil
+end
+
+local function ProbeNotificationDatabase(statics)
+    if State.toastDbProbed then return end
+    State.toastDbProbed = true
 
     pcall(function()
-        local f = io.open(STATUS_PATH, "w")
-        if f then
-            f:write(content)
-            f:close()
+        if not (IsValidUObject(statics) and statics.GetAstroNotificationDatabase) then
+            return
+        end
+        local db = statics:GetAstroNotificationDatabase()
+        if not IsValidUObject(db) then
+            Log("Toast 数据库探查: GetAstroNotificationDatabase 返回无效对象",
+                "ToastDB probe: invalid db object")
+            return
+        end
+
+        -- 优先借用清爽的通用任务图标 MissionObjectiveProgressNotifIcon
+        pcall(function()
+            local icon = db.MissionObjectiveProgressNotifIcon
+            if IsValidUObject(icon) then
+                State.toastDefaultIcon = icon
+            end
+        end)
+
+        -- 图标兜底：从名称含 Icon 且非缺氧/断电警告的 ObjectProperty 中挑选
+        if State.toastDefaultIcon == nil then
+            local cls = nil
+            pcall(function() cls = db:GetClass() end)
+            if IsValidUObject(cls) then
+                pcall(function()
+                    cls:ForEachProperty(function(prop)
+                        if State.toastDefaultIcon ~= nil then return end
+                        local pName, pType = nil, nil
+                        pcall(function() pName = prop:GetFName():ToString() end)
+                        pcall(function() pType = prop:GetClass():GetFName():ToString() end)
+                        if pType == "ObjectProperty" and pName and pName:lower():find("icon") and not IsBadToastIconName(pName) then
+                            pcall(function()
+                                local obj = db[pName]
+                                if IsValidUObject(obj) and not IsBadToastIconName(SafeGetFullName(obj)) then
+                                    State.toastDefaultIcon = obj
+                                end
+                            end)
+                        end
+                    end)
+                end)
+            end
         end
     end)
+
+    local iconName = IsValidUObject(State.toastDefaultIcon) and SafeGetFullName(State.toastDefaultIcon) or "nil"
+    Log("Toast 图标探查完成: icon=" .. iconName,
+        "ToastDB probed: hasIcon=" .. tostring(IsValidUObject(State.toastDefaultIcon)))
+end
+
+local function GetToastStatics()
+    local statics = State.toastStatics
+    if not IsValidUObject(statics) then
+        local okFind, found = pcall(StaticFindObject, "/Script/Astro.Default__AstroNotificationStatics")
+        if okFind and IsValidUObject(found) then
+            statics = found
+            State.toastStatics = found
+        else
+            statics = nil
+        end
+    end
+    if not IsValidUObject(statics) or (not statics.PresentBiomeToastNotification and not statics.PresentToastNotification) then
+        return nil
+    end
+    return statics
+end
+
+ShowNativeToast = function(title, body, badgeColor, soundEvent, pc)
+    local targetPc = IsValidUObject(pc) and pc or GetLocalPlayerController()
+    if not IsValidUObject(targetPc) then
+        return false
+    end
+
+    local statics = GetToastStatics()
+    if not statics then
+        Log("Toast 发送跳过: 未找到 Default__AstroNotificationStatics 或通知函数",
+            "Toast SKIP: AstroNotificationStatics unavailable")
+        return false
+    end
+
+    ProbeNotificationDatabase(statics)
+
+    local titleText, ftModeT = MakeFText(title)
+    local bodyText, ftModeB = MakeFText(body)
+    if titleText == nil or bodyText == nil then
+        Log(string.format("Toast 发送跳过: FText 构造失败 (title=%s body=%s)", tostring(ftModeT), tostring(ftModeB)),
+            "Toast SKIP: FText unavailable")
+        return false
+    end
+
+    local color = badgeColor or ASTRO_COLOR.AstroBlue
+    local snd = (soundEvent ~= nil) and tostring(soundEvent) or ""
+    local hasIcon = IsValidUObject(State.toastDefaultIcon)
+    local authoringData = {
+        CustomBadgeColor = color,
+        ToastTitle = titleText,
+        ToastText = bodyText,
+        SoundEvent = snd,
+    }
+    if hasIcon then
+        authoringData.ResourceObjectBadge = State.toastDefaultIcon
+    end
+
+    -- 优先使用官方单槽即时顶替接口 PresentBiomeToastNotification（0ms 替换、不排队、与普通 Toast 隔离）
+    local apiName = "Toast"
+    local okCall, errCall = false, nil
+    if statics.PresentBiomeToastNotification then
+        apiName = "BiomeToast"
+        okCall, errCall = pcall(function()
+            statics:PresentBiomeToastNotification(targetPc, authoringData)
+        end)
+    else
+        okCall, errCall = pcall(function()
+            statics:PresentToastNotification(targetPc, authoringData, false)
+        end)
+    end
+
+    if (not okCall) or State.toastLogCount < 10 then
+        if okCall then
+            State.toastLogCount = State.toastLogCount + 1
+        end
+        Log(string.format(
+            "Toast 发送 [%s] api=%s ok=%s err=%s ft=%s/%s color=%s icon=%s snd=%s",
+            tostring(title), apiName, tostring(okCall), tostring(errCall),
+            tostring(ftModeT), tostring(ftModeB), tostring(color),
+            tostring(hasIcon), tostring(snd)
+        ), string.format(
+            "Toast api=%s ok=%s ft=%s color=%s icon=%s",
+            apiName, tostring(okCall), tostring(ftModeT), tostring(color), tostring(hasIcon)
+        ))
+    end
+
+    return okCall
 end
 
 local function SetupHooks()
@@ -1063,7 +1233,15 @@ local function SetupHooks()
                                 "安全熔断: 当前半径 d=%.2fm 与目标 R=%.2fm 相差超过 100m，已拦截本次整平（请按 Home 重新锁高）",
                                 d / 100.0, targetR / 100.0
                             ), "FUSE: delta > 100m, skipped")
-                            WriteStatusFile("安全拦截：海拔相差超100m，请按 Home 重锁")
+                            if ShowNativeToast then
+                                ShowNativeToast(
+                                    "球面整平已拦截",
+                                    string.format("海拔差超 100m（当前 %.1fm / 锁定 %.1fm），请按 Home 重锁", d / 100.0, targetR / 100.0),
+                                    ASTRO_COLOR.SafetyOrange,
+                                    ASTRO_SOUND.Alert,
+                                    controller
+                                )
+                            end
                         end
                         pcall(function()
                             if IsUsingParam and IsUsingParam.set then IsUsingParam:set(false) end
@@ -1265,7 +1443,8 @@ local function ToggleEnabled()
     if not CheckKeyDebounce("INS") then return end
     ExecuteInGameThread(function()
         SetupHooks() -- 确保延迟加载场景下所有 Hook 已就绪
-        GetAstroGameState(GetLocalPlayerController())
+        local pc = GetLocalPlayerController()
+        GetAstroGameState(pc)
         State.enabled = not State.enabled
         if not State.radiusLocked then
             State.strokeRadius = nil
@@ -1277,13 +1456,13 @@ local function ToggleEnabled()
             InspectDeformationParamsStruct(false)
             Log("连续球面整平已【开启】(Insert)", "Spherical Flatten: ON (Insert)")
             if State.radiusLocked and State.lockedRadius then
-                WriteStatusFile(string.format("已开启球面整平（锁定海拔 R = %.2f m）", State.lockedRadius / 100.0))
+                ShowNativeToast("球面整平：已开启", string.format("已锁定海拔 R = %.2f m", State.lockedRadius / 100.0), ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc)
             else
-                WriteStatusFile("已开启球面整平（自动落笔海拔，按 Home 锁高）")
+                ShowNativeToast("球面整平：已开启", "自动落笔海拔（按 Home 锁高）", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc)
             end
         else
             Log("连续球面整平已【关闭】(Insert)，已恢复原版行为", "Spherical Flatten: OFF (Insert)")
-            WriteStatusFile("已关闭球面整平，已恢复原版手感")
+            ShowNativeToast("球面整平：已关闭", "已恢复原版整平手感", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Disable, pc)
         end
     end)
 end
@@ -1292,23 +1471,23 @@ local function ToggleRadiusLock()
     if not CheckKeyDebounce("HOME") then return end
     ExecuteInGameThread(function()
         SetupHooks()
-        GetAstroGameState(GetLocalPlayerController())
+        local pc = GetLocalPlayerController()
+        GetAstroGameState(pc)
         if State.radiusLocked then
             State.radiusLocked = false
             State.lockedRadius = nil
             State.strokeRadius = nil
             Log("基准海拔锁定已【解除】(Home)，下次整平将自动取落笔点海拔",
                 "Altitude Lock: UNLOCKED (Home)")
-            WriteStatusFile("已解除基准海拔锁定（自动取落笔点海拔）")
+            ShowNativeToast("海拔锁定：已解除", "下次整平将自动取落笔点海拔", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Unlock, pc)
             return
         end
 
-        local pc = GetLocalPlayerController()
         local pos, src = SampleAimLocation(pc)
         if not pos then
             Log("锁高失败: 未能获取到地形工具瞄准点或玩家位置，请进入存档后重试",
                 "Altitude Lock FAILED: no aim/pawn position")
-            WriteStatusFile("锁高失败：未能获取瞄准点或玩家位置")
+            ShowNativeToast("海拔锁定失败", "未检测到瞄准点或角色位置，请进入存档后重试", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
             return
         end
 
@@ -1316,7 +1495,7 @@ local function ToggleRadiusLock()
         if not center then
             Log("锁高失败: 未能获取到当前所在星球 SolarBody 球心",
                 "Altitude Lock FAILED: no SolarBody center")
-            WriteStatusFile("锁高失败：未能获取当前星球球心")
+            ShowNativeToast("海拔锁定失败", "未检测到当前星球球心", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
             return
         end
 
@@ -1324,7 +1503,7 @@ local function ToggleRadiusLock()
         if r < 1.0 then
             Log("锁高失败: 计算海拔半径异常 r=" .. tostring(r),
                 "Altitude Lock FAILED: invalid radius")
-            WriteStatusFile("锁高失败：计算海拔半径异常")
+            ShowNativeToast("海拔锁定失败", "计算海拔半径异常", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
             return
         end
 
@@ -1335,7 +1514,7 @@ local function ToggleRadiusLock()
             "基准海拔已【锁定】(Home) R = %.2f (cm) | 来源=%s | 采样点=%s | 星球=%s | 球心=%s",
             r, tostring(src), FormatVec(pos), tostring(planetName), FormatVec(center)
         ), string.format("Altitude Lock: LOCKED R = %.2f (%s)", r, tostring(src)))
-        WriteStatusFile(string.format("已锁定基准海拔 R = %.2f m", r / 100.0))
+        ShowNativeToast("海拔锁定：已锁定", string.format("基准半径 R = %.2f m", r / 100.0), ASTRO_COLOR.OxygenBlue, ASTRO_SOUND.Lock, pc)
     end)
 end
 
@@ -1344,7 +1523,7 @@ local function TriggerReflectionDump()
     ExecuteInGameThread(function()
         SetupHooks()
         RunReflectionDump()
-        WriteStatusFile("反射诊断已导出至 SphericalFlatten_dump.log")
+        ShowNativeToast("反射诊断已导出", "已保存至 SphericalFlatten_dump.log", ASTRO_COLOR.AstroBlue, ASTRO_SOUND.Lock)
     end)
 end
 
@@ -1355,7 +1534,6 @@ RotateLogIfNeeded()
 Log(string.format("%s v%s 已加载 | Insert=开关 Home=锁高 PageUp=反射导出 | 日志: %s",
     MOD_NAME, MOD_VERSION, LOG_PATH),
     string.format("Loaded v%s (Insert=Toggle, Home=LockRadius, PageUp=Dump)", MOD_VERSION))
-WriteStatusFile("插件已加载（v" .. MOD_VERSION .. "），按 Insert 开启")
 
 SetupHooks()
 

@@ -4,12 +4,10 @@
 .DESCRIPTION
     自动定位 Steam 版 Astroneer 的 Win64 目录、可选解压同目录下的 RE-UE4SS 压缩包、
     仅精准修改 ue4ss\UE4SS-settings.ini 中的 MajorVersion / MinorVersion（保留其余配置），
-    并复制 SphericalFlatten 插件与可选状态浮窗脚本。
+    并复制 SphericalFlatten 插件本体。
 #>
 param(
     [string]$GameBinDir = '',
-    [switch]$IncludeOverlay,
-    [switch]$NoOverlay,
     [switch]$NonInteractive
 )
 
@@ -257,8 +255,6 @@ if ($running) {
 $srcModDir = Join-Path $PSScriptRoot 'ue4ss\Mods\SphericalFlatten'
 $srcMainLua = Join-Path $srcModDir 'Scripts\main.lua'
 $srcEnabled = Join-Path $srcModDir 'enabled.txt'
-$srcOverlayPs1 = Join-Path $srcModDir 'overlay.ps1'
-$srcOverlayVbs = Join-Path $PSScriptRoot 'StartOverlay.vbs'
 
 if (-not (Test-Path -LiteralPath $srcMainLua)) {
     Write-Host "[错误] 未找到插件主文件：$srcMainLua" -ForegroundColor Red
@@ -372,7 +368,7 @@ if ($iniResult.Changed) {
 }
 Write-Host "[3/4] 配置文件状态：$iniStatus" -ForegroundColor Green
 
-# 6. 复制插件与可选浮窗
+# 6. 复制插件本体
 $dstModDir = Join-Path $targetBinDir 'ue4ss\Mods\SphericalFlatten'
 $dstScriptsDir = Join-Path $dstModDir 'Scripts'
 New-Item -ItemType Directory -Path $dstScriptsDir -Force | Out-Null
@@ -381,33 +377,29 @@ Copy-Item -LiteralPath $srcMainLua -Destination (Join-Path $dstScriptsDir 'main.
 if (Test-Path -LiteralPath $srcEnabled) {
     Copy-Item -LiteralPath $srcEnabled -Destination (Join-Path $dstModDir 'enabled.txt') -Force
 }
-if (Test-Path -LiteralPath $srcOverlayPs1) {
-    Copy-Item -LiteralPath $srcOverlayPs1 -Destination (Join-Path $dstModDir 'overlay.ps1') -Force
-}
 
-$installOverlay = $false
-if (Test-Path -LiteralPath $srcOverlayVbs) {
-    if ($NoOverlay) {
-        $installOverlay = $false
-    } elseif ($IncludeOverlay) {
-        $installOverlay = $true
-    } elseif ($NonInteractive) {
-        $installOverlay = $false
-    } else {
-        Write-Host ''
-        $ovAns = Read-Host '是否同时复制可选的状态浮窗快捷方式 StartOverlay.vbs？（仅复制，需手动双击才会运行）[Y/n]'
-        if ([string]::IsNullOrWhiteSpace($ovAns) -or $ovAns.Trim() -match '^(y|yes)$') {
-            $installOverlay = $true
+# 自动清理旧版（v0.6.x 及更早）遗留的外部状态浮窗文件
+$legacyFiles = @(
+    @{ Path = (Join-Path $targetBinDir 'StartOverlay.vbs'); Label = 'StartOverlay.vbs' },
+    @{ Path = (Join-Path $dstModDir 'overlay.ps1');         Label = 'overlay.ps1' },
+    @{ Path = (Join-Path $dstModDir 'status.txt');          Label = 'status.txt' }
+)
+$cleanedLegacy = New-Object System.Collections.Generic.List[string]
+foreach ($lf in $legacyFiles) {
+    if (Test-Path -LiteralPath $lf.Path) {
+        try {
+            Remove-Item -LiteralPath $lf.Path -Force -ErrorAction Stop
+            $cleanedLegacy.Add($lf.Label)
+        } catch {
+            Write-Host "[提示] 旧版文件正在被占用，未能自动删除：$($lf.Path)（请先退出旧版状态浮窗后再手动删除）" -ForegroundColor Yellow
         }
     }
 }
 
-$overlayStatus = '未安装（可随时手动复制 StartOverlay.vbs）'
-if ($installOverlay) {
-    Copy-Item -LiteralPath $srcOverlayVbs -Destination (Join-Path $targetBinDir 'StartOverlay.vbs') -Force
-    $overlayStatus = '已复制 StartOverlay.vbs（需要时手动双击启动，建议游戏设无边框窗口）'
+Write-Host '[4/4] 插件部署：已部署 SphericalFlatten（游戏内自带原生气泡与音效提示）' -ForegroundColor Green
+if ($cleanedLegacy.Count -gt 0) {
+    Write-Host "      已自动清理旧版残留的外部浮窗文件：$($cleanedLegacy -join ', ')" -ForegroundColor Cyan
 }
-Write-Host "[4/4] 插件与浮窗：已部署 SphericalFlatten；浮窗：$overlayStatus" -ForegroundColor Green
 
 # 7. 完成汇总
 Write-Host ''
