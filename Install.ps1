@@ -255,6 +255,7 @@ if ($running) {
 $srcModDir = Join-Path $PSScriptRoot 'ue4ss\Mods\SphericalFlatten'
 $srcMainLua = Join-Path $srcModDir 'Scripts\main.lua'
 $srcEnabled = Join-Path $srcModDir 'enabled.txt'
+$srcConfig = Join-Path $srcModDir 'config.lua'
 
 if (-not (Test-Path -LiteralPath $srcMainLua)) {
     Write-Host "[错误] 未找到插件主文件：$srcMainLua" -ForegroundColor Red
@@ -378,6 +379,17 @@ if (Test-Path -LiteralPath $srcEnabled) {
     Copy-Item -LiteralPath $srcEnabled -Destination (Join-Path $dstModDir 'enabled.txt') -Force
 }
 
+$dstConfig = Join-Path $dstModDir 'config.lua'
+$configStatus = ''
+if (Test-Path -LiteralPath $srcConfig) {
+    if (Test-Path -LiteralPath $dstConfig) {
+        $configStatus = '已保留你原有的 config.lua 配置'
+    } else {
+        Copy-Item -LiteralPath $srcConfig -Destination $dstConfig -Force
+        $configStatus = '已写入默认 config.lua'
+    }
+}
+
 # 自动清理旧版（v0.6.x 及更早）遗留的外部状态浮窗文件
 $legacyFiles = @(
     @{ Path = (Join-Path $targetBinDir 'StartOverlay.vbs'); Label = 'StartOverlay.vbs' },
@@ -397,6 +409,9 @@ foreach ($lf in $legacyFiles) {
 }
 
 Write-Host '[4/4] 插件部署：已部署 SphericalFlatten（游戏内自带原生气泡与音效提示）' -ForegroundColor Green
+if (-not [string]::IsNullOrEmpty($configStatus)) {
+    Write-Host "      配置文件：$configStatus" -ForegroundColor Cyan
+}
 if ($cleanedLegacy.Count -gt 0) {
     Write-Host "      已自动清理旧版残留的外部浮窗文件：$($cleanedLegacy -join ', ')" -ForegroundColor Cyan
 }
@@ -408,5 +423,6 @@ Write-Host '  安装完成！游戏内基本操作：' -ForegroundColor Cyan
 Write-Host '    1. 掏出地形工具，按住 Ctrl 进入整平模式' -ForegroundColor White
 Write-Host '    2. 按 Insert 开启 / 关闭球面整平' -ForegroundColor White
 Write-Host '    3. 对准基准地面按 Home 锁定 / 解锁统一海拔半径' -ForegroundColor White
+Write-Host '    如需改键或手动切换中/英文提示，可编辑 ue4ss\Mods\SphericalFlatten\config.lua' -ForegroundColor Gray
 Write-Host '============================================================' -ForegroundColor Cyan
 exit 0

@@ -2,14 +2,14 @@
 -- 目标版本: 1.47.12.0 Shipping (UE 4.27) / UE4SS v4.0.0
 -- 运行方式: 支持单人 / 联机房主 / 联机客机本地加载（仅房主安装时队友零安装亦可见同步地形），不修改游戏资源包与存档格式。
 --
--- 热键:
+-- 默认热键（可在上层目录 config.lua 中自定义）:
 --   Insert (INS)  开关连续等高球面整平（默认关闭）
 --   Home          锁定/解锁当前基准海拔半径 R
 --   PageUp        导出 DeformTool / AstroPlayerController / SolarBody / DeformationParamsT2 反射诊断日志
 --   Ctrl+R        UE4SS 热重载 Lua 脚本（需在 UE4SS-settings.ini 开启 EnableHotReloadSystem = 1）
 
 local MOD_NAME = "SphericalFlatten"
-local MOD_VERSION = "0.7.0"
+local MOD_VERSION = "0.8.0"
 
 -- 客机联机 RPC 节流间隔（约 30Hz）、跨星球安全熔断阈值（100m = 10000cm）与日志轮转阈值（512KB）
 local CLIENT_SUBMIT_INTERVAL = 0.033
@@ -47,6 +47,7 @@ end
 
 -- 前向声明（供 GetPlanetCenter / HandlePlanetChange 在切换星球时安全更新提示）
 local ShowNativeToast
+local ShowLocalizedToast
 
 -- 动态定位 Mod 根目录，确保日志文件稳定落在 ue4ss/Mods/SphericalFlatten/ 下
 local function ResolveModDir()
@@ -72,6 +73,30 @@ end
 local MOD_DIR = ResolveModDir()
 local LOG_PATH = MOD_DIR .. "SphericalFlatten.log"
 local DUMP_PATH = MOD_DIR .. "SphericalFlatten_dump.log"
+local CONFIG_PATH = MOD_DIR .. "config.lua"
+
+-- 默认用户配置（仅 4 项极简参数）
+local DEFAULT_CONFIG = {
+    language = "auto",
+    toggleKey = "INS",
+    lockRadiusKey = "HOME",
+    dumpKey = "PAGE_UP",
+}
+
+-- 运行时生效配置（由 LoadUserConfig 在纯 Lua 阶段填充，不触碰 UE UObject）
+local Config = {
+    language = DEFAULT_CONFIG.language,
+    toggleKeyName = DEFAULT_CONFIG.toggleKey,
+    toggleKeyDisplay = "Insert",
+    toggleKeyCode = nil,
+    lockRadiusKeyName = DEFAULT_CONFIG.lockRadiusKey,
+    lockRadiusKeyDisplay = "Home",
+    lockRadiusKeyCode = nil,
+    dumpKeyName = DEFAULT_CONFIG.dumpKey,
+    dumpKeyDisplay = "PageUp",
+    dumpKeyCode = nil,
+    warnings = {},
+}
 
 -- 全局状态（使用表收拢，便于热重载时清晰重置）
 local State = {
@@ -107,6 +132,8 @@ local State = {
     toastDbProbed = false,         -- 是否已探查过 AstroNotificationDatabase 图标
     toastDefaultIcon = nil,        -- 从通知数据库借用的现成合法图标 UObject（可选）
     toastLogCount = 0,             -- 调试计数：记录前 10 次原生 Toast 发送状态
+    i18nLib = nil,                 -- 缓存 /Script/Engine.Default__KismetInternationalizationLibrary
+    lastDetectedLang = nil,        -- 上次自动探测到的游戏语言（"zh" / "en"）
 }
 
 -- 从可执行文件静态提取确认的 EDeformType 枚举值
@@ -167,6 +194,274 @@ local function Log(msg, consoleMsg)
     AppendFile(LOG_PATH, fileLine)
     -- 控制台输出使用 ASCII 文本以防 Windows 代码页乱码
     print(string.format("[%s] %s\n", MOD_NAME, tostring(consoleMsg or msg)))
+end
+
+-- ============================================================
+-- 用户配置加载（纯 Lua，兼容 UTF-8 BOM + 沙箱隔离）
+-- ============================================================
+local KEY_ALIASES = {
+    INSERT = "INS",
+    DELETE = "DEL",
+    PAGEUP = "PAGE_UP",
+    PGUP = "PAGE_UP",
+    PRIOR = "PAGE_UP",
+    PAGEDOWN = "PAGE_DOWN",
+    PGDN = "PAGE_DOWN",
+    NEXT = "PAGE_DOWN",
+    ENTER = "RETURN",
+    ESC = "ESCAPE",
+    CAPSLOCK = "CAPS_LOCK",
+    NUMLOCK = "NUM_LOCK",
+    SCROLLLOCK = "SCROLL_LOCK",
+    PRINTSCREEN = "PRINT_SCREEN",
+    PRTSC = "PRINT_SCREEN",
+    LEFT = "LEFT_ARROW",
+    RIGHT = "RIGHT_ARROW",
+    UP = "UP_ARROW",
+    DOWN = "DOWN_ARROW",
+    ["0"] = "ZERO",
+    ["1"] = "ONE",
+    ["2"] = "TWO",
+    ["3"] = "THREE",
+    ["4"] = "FOUR",
+    ["5"] = "FIVE",
+    ["6"] = "SIX",
+    ["7"] = "SEVEN",
+    ["8"] = "EIGHT",
+    ["9"] = "NINE",
+    NUM0 = "NUM_ZERO",
+    NUM1 = "NUM_ONE",
+    NUM2 = "NUM_TWO",
+    NUM3 = "NUM_THREE",
+    NUM4 = "NUM_FOUR",
+    NUM5 = "NUM_FIVE",
+    NUM6 = "NUM_SIX",
+    NUM7 = "NUM_SEVEN",
+    NUM8 = "NUM_EIGHT",
+    NUM9 = "NUM_NINE",
+    NUMPAD0 = "NUM_ZERO",
+    NUMPAD1 = "NUM_ONE",
+    NUMPAD2 = "NUM_TWO",
+    NUMPAD3 = "NUM_THREE",
+    NUMPAD4 = "NUM_FOUR",
+    NUMPAD5 = "NUM_FIVE",
+    NUMPAD6 = "NUM_SIX",
+    NUMPAD7 = "NUM_SEVEN",
+    NUMPAD8 = "NUM_EIGHT",
+    NUMPAD9 = "NUM_NINE",
+    NUMPAD_0 = "NUM_ZERO",
+    NUMPAD_1 = "NUM_ONE",
+    NUMPAD_2 = "NUM_TWO",
+    NUMPAD_3 = "NUM_THREE",
+    NUMPAD_4 = "NUM_FOUR",
+    NUMPAD_5 = "NUM_FIVE",
+    NUMPAD_6 = "NUM_SIX",
+    NUMPAD_7 = "NUM_SEVEN",
+    NUMPAD_8 = "NUM_EIGHT",
+    NUMPAD_9 = "NUM_NINE",
+    MINUS = "OEM_MINUS",
+    PLUS = "OEM_PLUS",
+    COMMA = "OEM_COMMA",
+    PERIOD = "OEM_PERIOD",
+}
+
+local KEY_DISPLAY_NAMES = {
+    INS = "Insert",
+    DEL = "Delete",
+    HOME = "Home",
+    END = "End",
+    PAGE_UP = "PageUp",
+    PAGE_DOWN = "PageDown",
+    RETURN = "Enter",
+    ESCAPE = "Esc",
+    BACKSPACE = "Backspace",
+    CAPS_LOCK = "CapsLock",
+    NUM_LOCK = "NumLock",
+    SCROLL_LOCK = "ScrollLock",
+    PRINT_SCREEN = "PrintScreen",
+    LEFT_ARROW = "Left",
+    RIGHT_ARROW = "Right",
+    UP_ARROW = "Up",
+    DOWN_ARROW = "Down",
+    ZERO = "0",
+    ONE = "1",
+    TWO = "2",
+    THREE = "3",
+    FOUR = "4",
+    FIVE = "5",
+    SIX = "6",
+    SEVEN = "7",
+    EIGHT = "8",
+    NINE = "9",
+    NUM_ZERO = "Num0",
+    NUM_ONE = "Num1",
+    NUM_TWO = "Num2",
+    NUM_THREE = "Num3",
+    NUM_FOUR = "Num4",
+    NUM_FIVE = "Num5",
+    NUM_SIX = "Num6",
+    NUM_SEVEN = "Num7",
+    NUM_EIGHT = "Num8",
+    NUM_NINE = "Num9",
+    OEM_MINUS = "-",
+    OEM_PLUS = "+",
+    OEM_COMMA = ",",
+    OEM_PERIOD = ".",
+}
+
+local function TrimString(s)
+    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function FormatKeyDisplay(canonical)
+    if not canonical or canonical == "" then
+        return "Disabled"
+    end
+    return KEY_DISPLAY_NAMES[canonical] or canonical
+end
+
+local function NormalizeLanguageConfig(rawVal, warnings)
+    if rawVal == nil then
+        return DEFAULT_CONFIG.language
+    end
+    if type(rawVal) ~= "string" then
+        table.insert(warnings, string.format("Invalid language type (%s), fallback to '%s'", type(rawVal), DEFAULT_CONFIG.language))
+        return DEFAULT_CONFIG.language
+    end
+    local s = TrimString(rawVal):lower():gsub("_", "-")
+    if s == "" or s == "auto" then
+        return "auto"
+    elseif s == "zh" or s:sub(1, 3) == "zh-" or s == "chinese" or s == "cn" then
+        return "zh"
+    elseif s == "en" or s:sub(1, 3) == "en-" or s == "english" then
+        return "en"
+    end
+    table.insert(warnings, string.format("Unknown language '%s', fallback to '%s'", tostring(rawVal), DEFAULT_CONFIG.language))
+    return DEFAULT_CONFIG.language
+end
+
+local function LookupUE4SSKey(canonical)
+    local ok, code = pcall(function()
+        if Key ~= nil then
+            return Key[canonical]
+        end
+        return nil
+    end)
+    if ok and code ~= nil then
+        return code
+    end
+    return nil
+end
+
+local function ResolveKeyConfig(fieldName, rawVal, defaultKeyName, allowDisable, warnings)
+    local fallbackCode = LookupUE4SSKey(defaultKeyName)
+    if rawVal == nil then
+        return defaultKeyName, FormatKeyDisplay(defaultKeyName), fallbackCode
+    end
+    if allowDisable and rawVal == false then
+        return "", "Disabled", nil
+    end
+    if type(rawVal) ~= "string" then
+        table.insert(warnings, string.format("%s must be a string, fallback to '%s'", fieldName, defaultKeyName))
+        return defaultKeyName, FormatKeyDisplay(defaultKeyName), fallbackCode
+    end
+
+    local cleaned = TrimString(rawVal):upper():gsub("[%s%-]+", "_")
+    if cleaned == "" then
+        if allowDisable then
+            return "", "Disabled", nil
+        end
+        table.insert(warnings, string.format("%s cannot be empty, fallback to '%s'", fieldName, defaultKeyName))
+        return defaultKeyName, FormatKeyDisplay(defaultKeyName), fallbackCode
+    end
+
+    local canonical = KEY_ALIASES[cleaned] or cleaned
+    local code = LookupUE4SSKey(canonical)
+    if code ~= nil then
+        return canonical, FormatKeyDisplay(canonical), code
+    end
+
+    -- 兼容类似 PAGE_UP 去下划线或直接匹配别名
+    local compact = cleaned:gsub("_", "")
+    local aliasFromCompact = KEY_ALIASES[compact]
+    if aliasFromCompact then
+        local aliasCode = LookupUE4SSKey(aliasFromCompact)
+        if aliasCode ~= nil then
+            return aliasFromCompact, FormatKeyDisplay(aliasFromCompact), aliasCode
+        end
+    end
+
+    table.insert(warnings, string.format("Invalid %s '%s', fallback to '%s'", fieldName, tostring(rawVal), defaultKeyName))
+    return defaultKeyName, FormatKeyDisplay(defaultKeyName), fallbackCode
+end
+
+local function LoadUserConfig()
+    local warnings = {}
+    local rawCfg = {}
+
+    local okOpen, f = pcall(io.open, CONFIG_PATH, "rb")
+    if okOpen and f then
+        local okRead, content = pcall(function() return f:read("*a") end)
+        f:close()
+        if okRead and type(content) == "string" then
+            -- 手动剥离 UTF-8 BOM (EF BB BF)，兼容 Windows 记事本保存
+            if content:sub(1, 3) == "\239\187\191" then
+                content = content:sub(4)
+            end
+            local env = {}
+            local chunk, loadErr = load(content, "@config.lua", "t", env)
+            if not chunk then
+                table.insert(warnings, "config.lua syntax error, using defaults: " .. tostring(loadErr))
+            else
+                local okRun, res = pcall(chunk)
+                if not okRun then
+                    table.insert(warnings, "config.lua runtime error, using defaults: " .. tostring(res))
+                elseif type(res) == "table" then
+                    rawCfg = res
+                else
+                    -- 兼容直接赋值写法（例如 language = "en"）
+                    rawCfg = env
+                end
+            end
+        else
+            table.insert(warnings, "Failed to read config.lua, using defaults")
+        end
+    else
+        table.insert(warnings, "config.lua not found, using defaults")
+    end
+
+    local lang = NormalizeLanguageConfig(rawCfg.language, warnings)
+    local toggleName, toggleDisplay, toggleCode = ResolveKeyConfig("toggleKey", rawCfg.toggleKey, DEFAULT_CONFIG.toggleKey, false, warnings)
+    local lockName, lockDisplay, lockCode = ResolveKeyConfig("lockRadiusKey", rawCfg.lockRadiusKey, DEFAULT_CONFIG.lockRadiusKey, false, warnings)
+    local dumpName, dumpDisplay, dumpCode = ResolveKeyConfig("dumpKey", rawCfg.dumpKey, DEFAULT_CONFIG.dumpKey, true, warnings)
+
+    -- 重复绑定检测（仅警告，不崩溃）
+    local seen = {}
+    for _, item in ipairs({
+        { label = "toggleKey", name = toggleName },
+        { label = "lockRadiusKey", name = lockName },
+        { label = "dumpKey", name = dumpName },
+    }) do
+        if item.name ~= "" then
+            if seen[item.name] then
+                table.insert(warnings, string.format("Duplicate key '%s' bound to %s and %s", item.name, seen[item.name], item.label))
+            else
+                seen[item.name] = item.label
+            end
+        end
+    end
+
+    Config.language = lang
+    Config.toggleKeyName = toggleName
+    Config.toggleKeyDisplay = toggleDisplay
+    Config.toggleKeyCode = toggleCode
+    Config.lockRadiusKeyName = lockName
+    Config.lockRadiusKeyDisplay = lockDisplay
+    Config.lockRadiusKeyCode = lockCode
+    Config.dumpKeyName = dumpName
+    Config.dumpKeyDisplay = dumpDisplay
+    Config.dumpKeyCode = dumpCode
+    Config.warnings = warnings
 end
 
 -- ============================================================
@@ -420,8 +715,8 @@ local function HandlePlanetChange(newPlanetName, newCenter)
             State.lockedRadius = nil
             Log("跨星球安全保护: 已自动解除旧星球基准海拔锁定",
                 "Planet changed -> auto unlocked altitude")
-            if ShowNativeToast then
-                ShowNativeToast("跨星球自动解锁", "已切换星球，旧海拔锁定已解除", ASTRO_COLOR.GoldenYellow, ASTRO_SOUND.Unlock)
+            if ShowLocalizedToast then
+                ShowLocalizedToast("planet_unlock", ASTRO_COLOR.GoldenYellow, ASTRO_SOUND.Unlock)
             end
         end
     end
@@ -1053,6 +1348,184 @@ ShowNativeToast = function(title, body, badgeColor, soundEvent, pc)
     return okCall
 end
 
+-- ============================================================
+-- v0.8.0 自动游戏语言识别与双语 Toast 文案（仅在 GameThread 调用）
+-- ============================================================
+local function SafeUnrealStringToLua(val)
+    if val == nil then return nil end
+    if type(val) == "string" then
+        return val
+    end
+    local okToStr, s = pcall(function()
+        if val.ToString then
+            return val:ToString()
+        end
+        return nil
+    end)
+    if okToStr and type(s) == "string" then
+        return s
+    end
+    local okT, ts = pcall(tostring, val)
+    if okT and type(ts) == "string" and not ts:find("^userdata:") and not ts:find("^table:") then
+        return ts
+    end
+    return nil
+end
+
+local function DetectGameLanguage()
+    local detectedRaw = nil
+    local source = "fallback"
+
+    -- 优先级 1：KismetInternationalizationLibrary (GetCurrentLanguage -> GetCurrentCulture)
+    local lib = State.i18nLib
+    if not IsValidUObject(lib) then
+        local okFind, found = pcall(StaticFindObject, "/Script/Engine.Default__KismetInternationalizationLibrary")
+        if okFind and IsValidUObject(found) then
+            lib = found
+            State.i18nLib = found
+        else
+            lib = nil
+        end
+    end
+
+    if IsValidUObject(lib) then
+        local okLang, langVal = pcall(function()
+            if lib.GetCurrentLanguage then
+                return lib:GetCurrentLanguage()
+            end
+            return nil
+        end)
+        if okLang then
+            local s = SafeUnrealStringToLua(langVal)
+            if s and TrimString(s) ~= "" then
+                detectedRaw = s
+                source = "GetCurrentLanguage"
+            end
+        end
+
+        if not detectedRaw then
+            local okCul, culVal = pcall(function()
+                if lib.GetCurrentCulture then
+                    return lib:GetCurrentCulture()
+                end
+                return nil
+            end)
+            if okCul then
+                local s = SafeUnrealStringToLua(culVal)
+                if s and TrimString(s) ~= "" then
+                    detectedRaw = s
+                    source = "GetCurrentCulture"
+                end
+            end
+        end
+    end
+
+    -- 优先级 2：兜底 KismetSystemLibrary:GetDefaultLanguage()
+    if not detectedRaw then
+        local okSys, sysVal = pcall(function()
+            local sysLib = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+            if IsValidUObject(sysLib) and sysLib.GetDefaultLanguage then
+                return sysLib:GetDefaultLanguage()
+            end
+            return nil
+        end)
+        if okSys then
+            local s = SafeUnrealStringToLua(sysVal)
+            if s and TrimString(s) ~= "" then
+                detectedRaw = s
+                source = "KismetSystemLibrary.GetDefaultLanguage"
+            end
+        end
+    end
+
+    local resolved = "en"
+    if detectedRaw then
+        local lower = TrimString(detectedRaw):lower():gsub("_", "-")
+        if lower:sub(1, 2) == "zh" or lower:find("chinese", 1, true) then
+            resolved = "zh"
+        end
+    end
+
+    if State.lastDetectedLang ~= resolved then
+        State.lastDetectedLang = resolved
+        Log(string.format("Auto language detected: %s (raw=%s, src=%s)",
+            resolved, tostring(detectedRaw), source),
+            string.format("Auto language: %s (raw=%s)", resolved, tostring(detectedRaw)))
+    end
+
+    return resolved
+end
+
+local function GetEffectiveLanguage()
+    if Config.language == "zh" or Config.language == "en" then
+        return Config.language
+    end
+    return DetectGameLanguage()
+end
+
+local TOAST_TEXT = {
+    planet_unlock = {
+        zh = { "跨星球自动解锁", "已切换星球，旧海拔锁定已解除" },
+        en = { "Planet Changed", "Previous altitude lock cleared" },
+    },
+    fuse_blocked = {
+        zh = { "球面整平已拦截", "海拔差超 100m（当前 %.1fm / 锁定 %.1fm），请按 %s 重锁" },
+        en = { "Flatten Blocked", "Delta > 100m (cur %.1fm / lock %.1fm), press %s to relock" },
+    },
+    toggle_on_locked = {
+        zh = { "球面整平：已开启", "已锁定海拔 R = %.2f m" },
+        en = { "Spherical Flatten: ON", "Locked altitude R = %.2f m" },
+    },
+    toggle_on_auto = {
+        zh = { "球面整平：已开启", "自动落笔海拔（按 %s 锁高）" },
+        en = { "Spherical Flatten: ON", "Auto stroke altitude (%s to lock)" },
+    },
+    toggle_off = {
+        zh = { "球面整平：已关闭", "已恢复原版整平手感" },
+        en = { "Spherical Flatten: OFF", "Restored vanilla flattening" },
+    },
+    lock_cleared = {
+        zh = { "海拔锁定：已解除", "下次整平将自动取落笔点海拔" },
+        en = { "Altitude Lock: OFF", "Next stroke uses aim altitude" },
+    },
+    lock_fail_no_aim = {
+        zh = { "海拔锁定失败", "未检测到瞄准点或角色位置，请进入存档后重试" },
+        en = { "Altitude Lock Failed", "No aim or character position found" },
+    },
+    lock_fail_no_planet = {
+        zh = { "海拔锁定失败", "未检测到当前星球球心" },
+        en = { "Altitude Lock Failed", "Current planet center not found" },
+    },
+    lock_fail_invalid_r = {
+        zh = { "海拔锁定失败", "计算海拔半径异常" },
+        en = { "Altitude Lock Failed", "Invalid altitude radius" },
+    },
+    lock_on = {
+        zh = { "海拔锁定：已锁定", "基准半径 R = %.2f m" },
+        en = { "Altitude Lock: ON", "Target radius R = %.2f m" },
+    },
+    dump_saved = {
+        zh = { "反射诊断已导出", "已保存至 SphericalFlatten_dump.log" },
+        en = { "Reflection Dump Saved", "Saved to SphericalFlatten_dump.log" },
+    },
+}
+
+ShowLocalizedToast = function(msgKey, badgeColor, soundEvent, pc, ...)
+    local entry = TOAST_TEXT[msgKey]
+    if not entry then return false end
+    local lang = GetEffectiveLanguage()
+    local pair = entry[lang] or entry.en
+    local title = pair[1]
+    local body = pair[2]
+    if select("#", ...) > 0 then
+        local okFmt, formatted = pcall(string.format, body, ...)
+        if okFmt then
+            body = formatted
+        end
+    end
+    return ShowNativeToast(title, body, badgeColor, soundEvent, pc)
+end
+
 local function SetupHooks()
     -- 1. 客机预测防双倍发包标记：/Script/Astro.AstroPlayerController:ServerDoDeformation
     TryRegisterHook("ServerDoDeformation", "/Script/Astro.AstroPlayerController:ServerDoDeformation",
@@ -1230,16 +1703,18 @@ local function SetupHooks()
                         if (now - State.lastFuseWarnClock) > 2.0 then
                             State.lastFuseWarnClock = now
                             Log(string.format(
-                                "安全熔断: 当前半径 d=%.2fm 与目标 R=%.2fm 相差超过 100m，已拦截本次整平（请按 Home 重新锁高）",
-                                d / 100.0, targetR / 100.0
+                                "安全熔断: 当前半径 d=%.2fm 与目标 R=%.2fm 相差超过 100m，已拦截本次整平（请按 %s 重新锁高）",
+                                d / 100.0, targetR / 100.0, Config.lockRadiusKeyDisplay
                             ), "FUSE: delta > 100m, skipped")
-                            if ShowNativeToast then
-                                ShowNativeToast(
-                                    "球面整平已拦截",
-                                    string.format("海拔差超 100m（当前 %.1fm / 锁定 %.1fm），请按 Home 重锁", d / 100.0, targetR / 100.0),
+                            if ShowLocalizedToast then
+                                ShowLocalizedToast(
+                                    "fuse_blocked",
                                     ASTRO_COLOR.SafetyOrange,
                                     ASTRO_SOUND.Alert,
-                                    controller
+                                    controller,
+                                    d / 100.0,
+                                    targetR / 100.0,
+                                    Config.lockRadiusKeyDisplay
                                 )
                             end
                         end
@@ -1440,7 +1915,7 @@ local function CheckKeyDebounce(keyName)
 end
 
 local function ToggleEnabled()
-    if not CheckKeyDebounce("INS") then return end
+    if not CheckKeyDebounce("toggle") then return end
     ExecuteInGameThread(function()
         SetupHooks() -- 确保延迟加载场景下所有 Hook 已就绪
         local pc = GetLocalPlayerController()
@@ -1454,21 +1929,23 @@ local function ToggleEnabled()
             State.lastActiveDeformClock = 0
             State.lastClientSubmitClock = 0
             InspectDeformationParamsStruct(false)
-            Log("连续球面整平已【开启】(Insert)", "Spherical Flatten: ON (Insert)")
+            Log(string.format("连续球面整平已【开启】(%s)", Config.toggleKeyDisplay),
+                string.format("Spherical Flatten: ON (%s)", Config.toggleKeyDisplay))
             if State.radiusLocked and State.lockedRadius then
-                ShowNativeToast("球面整平：已开启", string.format("已锁定海拔 R = %.2f m", State.lockedRadius / 100.0), ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc)
+                ShowLocalizedToast("toggle_on_locked", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc, State.lockedRadius / 100.0)
             else
-                ShowNativeToast("球面整平：已开启", "自动落笔海拔（按 Home 锁高）", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc)
+                ShowLocalizedToast("toggle_on_auto", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc, Config.lockRadiusKeyDisplay)
             end
         else
-            Log("连续球面整平已【关闭】(Insert)，已恢复原版行为", "Spherical Flatten: OFF (Insert)")
-            ShowNativeToast("球面整平：已关闭", "已恢复原版整平手感", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Disable, pc)
+            Log(string.format("连续球面整平已【关闭】(%s)，已恢复原版行为", Config.toggleKeyDisplay),
+                string.format("Spherical Flatten: OFF (%s)", Config.toggleKeyDisplay))
+            ShowLocalizedToast("toggle_off", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Disable, pc)
         end
     end)
 end
 
 local function ToggleRadiusLock()
-    if not CheckKeyDebounce("HOME") then return end
+    if not CheckKeyDebounce("lock") then return end
     ExecuteInGameThread(function()
         SetupHooks()
         local pc = GetLocalPlayerController()
@@ -1477,9 +1954,9 @@ local function ToggleRadiusLock()
             State.radiusLocked = false
             State.lockedRadius = nil
             State.strokeRadius = nil
-            Log("基准海拔锁定已【解除】(Home)，下次整平将自动取落笔点海拔",
-                "Altitude Lock: UNLOCKED (Home)")
-            ShowNativeToast("海拔锁定：已解除", "下次整平将自动取落笔点海拔", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Unlock, pc)
+            Log(string.format("基准海拔锁定已【解除】(%s)，下次整平将自动取落笔点海拔", Config.lockRadiusKeyDisplay),
+                string.format("Altitude Lock: UNLOCKED (%s)", Config.lockRadiusKeyDisplay))
+            ShowLocalizedToast("lock_cleared", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Unlock, pc)
             return
         end
 
@@ -1487,7 +1964,7 @@ local function ToggleRadiusLock()
         if not pos then
             Log("锁高失败: 未能获取到地形工具瞄准点或玩家位置，请进入存档后重试",
                 "Altitude Lock FAILED: no aim/pawn position")
-            ShowNativeToast("海拔锁定失败", "未检测到瞄准点或角色位置，请进入存档后重试", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
+            ShowLocalizedToast("lock_fail_no_aim", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
             return
         end
 
@@ -1495,7 +1972,7 @@ local function ToggleRadiusLock()
         if not center then
             Log("锁高失败: 未能获取到当前所在星球 SolarBody 球心",
                 "Altitude Lock FAILED: no SolarBody center")
-            ShowNativeToast("海拔锁定失败", "未检测到当前星球球心", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
+            ShowLocalizedToast("lock_fail_no_planet", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
             return
         end
 
@@ -1503,7 +1980,7 @@ local function ToggleRadiusLock()
         if r < 1.0 then
             Log("锁高失败: 计算海拔半径异常 r=" .. tostring(r),
                 "Altitude Lock FAILED: invalid radius")
-            ShowNativeToast("海拔锁定失败", "计算海拔半径异常", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
+            ShowLocalizedToast("lock_fail_invalid_r", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
             return
         end
 
@@ -1511,19 +1988,19 @@ local function ToggleRadiusLock()
         State.lockedRadius = r
         State.strokeRadius = r
         Log(string.format(
-            "基准海拔已【锁定】(Home) R = %.2f (cm) | 来源=%s | 采样点=%s | 星球=%s | 球心=%s",
-            r, tostring(src), FormatVec(pos), tostring(planetName), FormatVec(center)
+            "基准海拔已【锁定】(%s) R = %.2f (cm) | 来源=%s | 采样点=%s | 星球=%s | 球心=%s",
+            Config.lockRadiusKeyDisplay, r, tostring(src), FormatVec(pos), tostring(planetName), FormatVec(center)
         ), string.format("Altitude Lock: LOCKED R = %.2f (%s)", r, tostring(src)))
-        ShowNativeToast("海拔锁定：已锁定", string.format("基准半径 R = %.2f m", r / 100.0), ASTRO_COLOR.OxygenBlue, ASTRO_SOUND.Lock, pc)
+        ShowLocalizedToast("lock_on", ASTRO_COLOR.OxygenBlue, ASTRO_SOUND.Lock, pc, r / 100.0)
     end)
 end
 
 local function TriggerReflectionDump()
-    if not CheckKeyDebounce("PAGE_UP") then return end
+    if not CheckKeyDebounce("dump") then return end
     ExecuteInGameThread(function()
         SetupHooks()
         RunReflectionDump()
-        ShowNativeToast("反射诊断已导出", "已保存至 SphericalFlatten_dump.log", ASTRO_COLOR.AstroBlue, ASTRO_SOUND.Lock)
+        ShowLocalizedToast("dump_saved", ASTRO_COLOR.AstroBlue, ASTRO_SOUND.Lock)
     end)
 end
 
@@ -1531,16 +2008,29 @@ end
 -- 初始化入口
 -- ============================================================
 RotateLogIfNeeded()
-Log(string.format("%s v%s 已加载 | Insert=开关 Home=锁高 PageUp=反射导出 | 日志: %s",
-    MOD_NAME, MOD_VERSION, LOG_PATH),
-    string.format("Loaded v%s (Insert=Toggle, Home=LockRadius, PageUp=Dump)", MOD_VERSION))
+LoadUserConfig()
+Log(string.format("%s v%s 已加载 | lang=%s | %s=开关 %s=锁高 %s=反射导出 | 日志: %s",
+    MOD_NAME, MOD_VERSION, Config.language,
+    Config.toggleKeyDisplay, Config.lockRadiusKeyDisplay, Config.dumpKeyDisplay, LOG_PATH),
+    string.format("Loaded v%s (lang=%s, Toggle=%s, Lock=%s, Dump=%s)",
+        MOD_VERSION, Config.language,
+        Config.toggleKeyDisplay, Config.lockRadiusKeyDisplay, Config.dumpKeyDisplay))
+for _, w in ipairs(Config.warnings) do
+    Log("配置提示: " .. w, "Config WARN: " .. w)
+end
 
 SetupHooks()
 
 -- 注册热键（Key 为 UE4SS C++ 内置全局枚举）
-pcall(RegisterKeyBind, Key.INS, ToggleEnabled)
-pcall(RegisterKeyBind, Key.HOME, ToggleRadiusLock)
-pcall(RegisterKeyBind, Key.PAGE_UP, TriggerReflectionDump)
+if Config.toggleKeyCode ~= nil then
+    pcall(RegisterKeyBind, Config.toggleKeyCode, ToggleEnabled)
+end
+if Config.lockRadiusKeyCode ~= nil then
+    pcall(RegisterKeyBind, Config.lockRadiusKeyCode, ToggleRadiusLock)
+end
+if Config.dumpKeyCode ~= nil then
+    pcall(RegisterKeyBind, Config.dumpKeyCode, TriggerReflectionDump)
+end
 
 -- 兼容存档中途按 Ctrl+R 热重载：初始化时静默建立一次当前 GameState 基准（不再挂全局 NotifyOnNewObject）
 pcall(function() GetAstroGameState(GetLocalPlayerController()) end)
