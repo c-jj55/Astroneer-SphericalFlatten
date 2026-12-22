@@ -1,6 +1,6 @@
 # Astroneer - Spherical Flatten (`v0.8.0`)
 
-> **English:** A lightweight **UE4SS Lua mod** for *Astroneer* that flattens terrain along each planet's true curvature instead of a flat tangent plane. Features altitude lock (`Home`), instant auto-detected **EN / ZH** in-game toasts & UI sounds, custom keys (`config.lua`), and multiplayer support (**client support experimental**). Requires [RE-UE4SS v4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled).
+> **English:** A lightweight **UE4SS Lua mod** for *Astroneer* that flattens terrain along each planet's true curvature instead of a flat tangent plane. Features altitude lock (`Home`), instant auto-detected **EN / ZH** in-game toasts & UI sounds, custom keys (`config.lua`), and multiplayer support (**client support experimental**). Requires [RE-UE4SS v4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled). Full English page & manual download also available on **[Nexus Mods](https://www.nexusmods.com/astroneer/mods/261)**.
 
 ## 效果展示
 
