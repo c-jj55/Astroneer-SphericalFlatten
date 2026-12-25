@@ -9,7 +9,7 @@
 --   Ctrl+R        UE4SS 热重载 Lua 脚本（需在 UE4SS-settings.ini 开启 EnableHotReloadSystem = 1）
 
 local MOD_NAME = "SphericalFlatten"
-local MOD_VERSION = "0.8.0"
+local MOD_VERSION = "0.8.1"
 
 -- 客机联机 RPC 节流间隔（约 30Hz）、跨星球安全熔断阈值（100m = 10000cm）与日志轮转阈值（512KB）
 local CLIENT_SUBMIT_INTERVAL = 0.033
@@ -109,6 +109,7 @@ local State = {
     lastAimClock = 0,          -- 最近目标点时间戳
     lastPlanetCenter = nil,        -- 最近缓存的球心 {X, Y, Z}
     lastPlanetName = nil,          -- 最近所在星球名称
+    brushMaterialStale = false,    -- 跨星球/切档后暂不信任旧星球残留的 BrushMaterialIndex，待原版操作刷新后恢复
     lastPlanetScanClock = -10,     -- GetPlanetCenter 兜底 FindAllOf 冷却时间戳（0.5s）
     inSelfDeformCall = false,      -- 主动调用 DoDeformation / ServerDoDeformation 重入守卫
     sawServerRpcInThisCall = false, -- 客机预测时检测游戏内部是否已自动发送 ServerDoDeformation
@@ -710,6 +711,7 @@ local function HandlePlanetChange(newPlanetName, newCenter)
         State.lastAimLocation = nil
         State.lastClientSubmitClock = 0
         State.lastActiveDeformClock = 0
+        State.brushMaterialStale = true
         if State.radiusLocked then
             State.radiusLocked = false
             State.lockedRadius = nil
@@ -1049,6 +1051,7 @@ local function NotifyGameStateObserved(gs)
         State.lastClientSubmitClock = 0
         State.lastActiveDeformClock = 0
         State.inSelfDeformCall = false
+        State.brushMaterialStale = true
         State.cachedPC = nil
         Log("检测到新 GameState，已重置星球缓存与海拔锁定状态",
             "New GameState -> reset planet & altitude lock")
@@ -1145,6 +1148,24 @@ local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos,
         end
     end)
 
+    -- 实测原版默认中性灰土材质索引为 128（HardnessLevel=0）；FlattenSubtractOnly(7) 对齐原版传 -1；
+    -- 其余填土整平优先复用地形枪当前有效材质索引（兼容地形分析仪/选色），跨星球/切档残留期与无效值回退 128
+    local materialIndex = 128
+    if opNum == 7 then
+        materialIndex = -1
+    else
+        pcall(function()
+            local m = SafeToNumber(tool.BrushMaterialIndex)
+            if State.brushMaterialStale then
+                if m == nil or m < 0 or m > 32767 or math.floor(m) == 128 then
+                    State.brushMaterialStale = false
+                end
+            elseif m ~= nil and m >= 0 and m <= 32767 then
+                materialIndex = math.floor(m)
+            end
+        end)
+    end
+
     State.deformSeq = State.deformSeq + 1
     local t = {}
 
@@ -1160,7 +1181,7 @@ local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos,
     if Has("DeltaTime") then t.DeltaTime = dt end
     if Has("HardnessPenetration") then t.HardnessPenetration = hardness end
     if Has("SequenceNumber") then t.SequenceNumber = (State.deformSeq % 65535) + 1 end
-    if Has("MaterialIndex") then t.MaterialIndex = -1 end
+    if Has("MaterialIndex") then t.MaterialIndex = materialIndex end
     if Has("ForceRemoveDecorators") then t.ForceRemoveDecorators = false end
     if Has("CreativeModeNoResourceCollection") then t.CreativeModeNoResourceCollection = false end
     if Has("bUseAlternatePolygonization") then t.bUseAlternatePolygonization = false end
@@ -1636,6 +1657,9 @@ local function SetupHooks()
                 end
 
                 if not State.enabled or not pos or VecLen(pos) <= 1.0 then
+                    if not State.enabled and State.brushMaterialStale and isUsing and canUse then
+                        State.brushMaterialStale = false
+                    end
                     return
                 end
 
@@ -1643,6 +1667,9 @@ local function SetupHooks()
                 local opNum = nil
                 pcall(function() opNum = SafeToNumber(tool.Operation) end)
                 if opNum == nil or not FLATTEN_OPS[opNum] then
+                    if State.brushMaterialStale and isUsing and canUse then
+                        State.brushMaterialStale = false
+                    end
                     return
                 end
 
@@ -1865,16 +1892,16 @@ local function SetupHooks()
                             State.activeDeformLogCount = State.activeDeformLogCount + 1
                             local opName = DEFORM_TYPE_NAMES[opNum] or tostring(opNum)
                             Log(string.format(
-                                "主动 %s #%d [%s] ok=%s(L:%s R:%s) suppress=%s(%s) | d=%.2f->R=%.2f dt=%.3f s=%.1f i=%.2f h=%d seq=%s | pos=%s n=%s | tool(%s/%s) hit(%s/%s)",
+                                "主动 %s #%d [%s] ok=%s(L:%s R:%s) suppress=%s(%s) | d=%.2f->R=%.2f dt=%.3f s=%.1f i=%.2f h=%d mat=%s seq=%s | pos=%s n=%s | tool(%s/%s) hit(%s/%s)",
                                 callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
                                 tostring(okSuppress), tostring(errSuppress),
-                                d, targetR, dt, scale, intensity, hardness, tostring(deformParams.SequenceNumber),
+                                d, targetR, dt, scale, intensity, hardness, tostring(deformParams.MaterialIndex), tostring(deformParams.SequenceNumber),
                                 FormatVec(newPos), FormatVec(newNormal),
                                 tostring(okToolL), tostring(okToolN),
                                 tostring(okHitIP), tostring(okHitIN)
                             ), string.format(
-                                "%s #%d [%s] ok=%s(L:%s R:%s) dt=%.3f",
-                                callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk), dt
+                                "%s #%d [%s] ok=%s(L:%s R:%s) dt=%.3f mat=%s",
+                                callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk), dt, tostring(deformParams.MaterialIndex)
                             ))
                         end
                     elseif (now - State.lastErrorLogClock) >= 2.0 then

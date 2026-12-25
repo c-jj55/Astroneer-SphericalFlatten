@@ -1,4 +1,4 @@
-# Astroneer - Spherical Flatten (`v0.8.0`)
+# Astroneer - Spherical Flatten (`v0.8.1`)
 
 > **English:** A lightweight **UE4SS Lua mod** for *Astroneer* that flattens terrain along each planet's true curvature instead of a flat tangent plane. Features altitude lock (`Home`), instant auto-detected **EN / ZH** in-game toasts & UI sounds, custom keys (`config.lua`), and multiplayer support (**client support experimental**). Requires [RE-UE4SS v4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled). Full English page & manual download also available on **[Nexus Mods](https://www.nexusmods.com/astroneer/mods/261)**.
 
@@ -33,7 +33,7 @@
 
 - **连续球面整平**：绕着星球一直铺也能保持垂直重力，告别“越铺越歪”。
 - **一键锁定海拔（`Home`）**：锁高后松手、绕开平台或走到基地另一端，都能按同一高度无缝衔接。
-- **不改 `.pak`、不改存档格式、免开 CE**：纯 Lua 脚本，不依赖固定内存地址（小更新不易失效）；卸载无格式残留；挖土 / 堆土 / 喷漆模式自动放行，也不改动地表颜色与材质。
+- **不改 `.pak`、不改存档格式、免开 CE**：纯 Lua 脚本，不依赖固定内存地址（小更新不易失效）；卸载无格式残留；挖土 / 堆土 / 喷漆模式自动放行；默认铺出原版标准硬度的泥土，并支持沿用地形分析仪或创造模式当前已激活的地表颜色。
 - **防误操作保护**：换星球或切换存档自动解锁旧高度；当前位置与锁定高度相差超过 **100 米**时自动拦截，避免顺手把地形拉坏。
 - **原生气泡与音效 + 自动中英文**：直接复用游戏自带的顶部提示气泡和官方 UI 轻音效，即时切换不排队、支持独占全屏，自动跟随游戏语言显示中文或英文。
 - **极简 `config.lua` 改键**：4 项纯文本配置，随时改快捷键或切换提示语言。
@@ -46,7 +46,7 @@
 | :--- | :--- |
 | 游戏版本 | **Steam `1.47.12.0 Shipping`**（Unreal Engine `4.27`） |
 | 运行框架 | **RE-UE4SS `v4.0.0`**（需单独下载，本仓库不打包第三方二进制） |
-| 测试覆盖 | 核心球面整平已在作者与朋友的两台 Windows Steam 电脑验证；`v0.8.0` 的双语原生气泡与自定义热键已在作者本机单人 / 房主实测通过 |
+| 测试覆盖 | 核心球面整平已在作者与朋友的两台 Windows Steam 电脑验证；`v0.8.1` 的地形硬度修复、地形分析仪取色兼容、双语原生气泡与自定义热键已在作者本机单人 / 房主实测通过 |
 | 联机状态 | **房主已实测可用**（队友免装即可看到同步地形）；**客机端属实验性支持**，尚待更多联机实测 |
 | 其他平台 | 其他版本号与 **XGP（Microsoft Store）版未测试**，不保证兼容 |
 
@@ -102,7 +102,7 @@ Astro\Binaries\Win64\
 
 </details>
 
-### 从旧版升级（`v0.6.x / v0.7.x` → `v0.8.0`）
+### 从旧版升级（`v0.6.x / v0.7.x / v0.8.0` → `v0.8.1`）
 
 无需重装 UE4SS。先**完全退出游戏**（若曾开启 `v0.6.x` 外部浮窗也一并关掉）：
 
@@ -149,6 +149,7 @@ Astro\Binaries\Win64\
 
 - **使用前先备份存档**：整平后的地形改动会正常写入存档，使用任何插件前都建议顺手备份（Steam 存档通常在 `%LocalAppData%\Astro\Saved\SaveGames\`）。
 - **土壤罐机制**：当前版本球面整平暂不消耗、也不产出背包土壤罐里的土壤。
+- **地形分析仪配色小技巧**：装上吸满颜色并开启的地形分析仪时，若中途普通挖过土，先关闭球面整平，用原版 `Ctrl`（整平）或 `Alt`（堆土）轻点一下地面刷出颜色，再按 `Insert` 开启球面整平即可继续铺出对应彩色。
 - **按 `Insert` 没反应？** 确认游戏启动后 `ue4ss\UE4SS.log` 有更新、已按住 `Ctrl` 处于整平模式，并检查输入法或键盘 `Fn` 锁。若换星或切档后高度异常，手动按一次 `Home` 解锁重采样即可。
 - **兼容性**：正常兼容 `.pak` 类 Mod 与多数其他 UE4SS Mod（留意按键冲突）；请勿与其他修改地形工具整平逻辑的 Mod/修改器同时开启；`dwmapi.dll` 可能与同名代理注入工具（如部分 ReShade 配置）冲突。
 - **长时间联机房主**：UE4SS 在 UE 4.27 上连续挂房几小时偶尔可能闪退，平时多上下载具或进庇护所顺手存个盘即可。
@@ -172,4 +173,4 @@ Astro\Binaries\Win64\
 
 - **作者与协作**：[@c-jj55](https://github.com/c-jj55)，本项目由 **AI 辅助开发**（Antigravity & Gemini）完成，全部代码纯文本公开并已在实机验证。
 - **随缘维护**：源于个人自用需求，不承诺第一时间跟进《Astroneer》后续大版本更新；若失效或你有更好的想法，欢迎直接 **Fork** 或提 **PR**。
-- **开源与致谢**：基于 [MIT License](LICENSE) 开源；感谢 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) 提供运行时脚本框架。
+- **开源与致谢**：基于 [MIT License](LICENSE) 开源；感谢 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) 提供运行时脚本框架；特别感谢 Nexus Mods 玩家 **Kotbuz** 反馈并协助定位 `v0.8.1` 的地形硬度与材质问题。
