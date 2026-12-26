@@ -1,6 +1,6 @@
-# Astroneer - Spherical Flatten (`v0.8.1`)
+# Astroneer - Spherical Flatten (`v0.9.0`)
 
-> **English:** A lightweight **UE4SS Lua mod** for *Astroneer* that flattens terrain along each planet's true curvature instead of a flat tangent plane. Features altitude lock (`Home`), instant auto-detected **EN / ZH** in-game toasts & UI sounds, custom keys (`config.lua`), and multiplayer support (**client support experimental**). Requires [RE-UE4SS v4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled). Full English page & manual download also available on **[Nexus Mods](https://www.nexusmods.com/astroneer/mods/261)**.
+> **English:** A lightweight **UE4SS Lua mod** for *Astroneer* that flattens terrain along each planet's true curvature instead of a flat tangent plane. Features altitude lock (`Home`), vanilla soil use with optional free-soil mode, instant auto-detected **EN / ZH** in-game toasts & UI sounds, custom keys (`config.lua`), and multiplayer support (**client support experimental**). Requires [RE-UE4SS v4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled). Full English page & manual download also available on **[Nexus Mods](https://www.nexusmods.com/astroneer/mods/261)**.
 
 ## 效果展示
 
@@ -34,9 +34,10 @@
 - **连续球面整平**：绕着星球一直铺也能保持垂直重力，告别“越铺越歪”。
 - **一键锁定海拔（`Home`）**：锁高后松手、绕开平台或走到基地另一端，都能按同一高度无缝衔接。
 - **不改 `.pak`、不改存档格式、免开 CE**：纯 Lua 脚本，不依赖固定内存地址（小更新不易失效）；卸载无格式残留；挖土 / 堆土 / 喷漆模式自动放行；默认铺出原版标准硬度的泥土，并支持沿用地形分析仪或创造模式当前已激活的地表颜色。
+- **原版土壤消耗（可切免土模式）**：默认和原版一样填坑耗土、削坡攒土并顺带采矿（没土时只削高不填低）；想大面积无消耗平地时，可在 `config.lua` 关掉或绑个快捷键随时切。
 - **防误操作保护**：换星球或切换存档自动解锁旧高度；当前位置与锁定高度相差超过 **100 米**时自动拦截，避免顺手把地形拉坏。
 - **原生气泡与音效 + 自动中英文**：直接复用游戏自带的顶部提示气泡和官方 UI 轻音效，即时切换不排队、支持独占全屏，自动跟随游戏语言显示中文或英文。
-- **极简 `config.lua` 改键**：4 项纯文本配置，随时改快捷键或切换提示语言。
+- **极简 `config.lua` 配置**：6 项纯文本开关，改快捷键、切提示语言、开关土壤消耗都在一个文件里。
 
 ---
 
@@ -46,7 +47,7 @@
 | :--- | :--- |
 | 游戏版本 | **Steam `1.47.12.0 Shipping`**（Unreal Engine `4.27`） |
 | 运行框架 | **RE-UE4SS `v4.0.0`**（需单独下载，本仓库不打包第三方二进制） |
-| 测试覆盖 | 核心球面整平已在作者与朋友的两台 Windows Steam 电脑验证；`v0.8.1` 的地形硬度修复、地形分析仪取色兼容、双语原生气泡与自定义热键已在作者本机单人 / 房主实测通过 |
+| 测试覆盖 | 核心球面整平已在作者与朋友的两台 Windows Steam 电脑验证；地形硬度与取色兼容、土壤消耗及免土切换、双语原生气泡与自定义配置均已在作者本机单人 / 房主实测通过 |
 | 联机状态 | **房主已实测可用**（队友免装即可看到同步地形）；**客机端属实验性支持**，尚待更多联机实测 |
 | 其他平台 | 其他版本号与 **XGP（Microsoft Store）版未测试**，不保证兼容 |
 
@@ -102,12 +103,13 @@ Astro\Binaries\Win64\
 
 </details>
 
-### 从旧版升级（`v0.6.x / v0.7.x / v0.8.0` → `v0.8.1`）
+### 从旧版升级（`v0.6.x / v0.7.x / v0.8.x` → `v0.9.0`）
 
 无需重装 UE4SS。先**完全退出游戏**（若曾开启 `v0.6.x` 外部浮窗也一并关掉）：
 
 - **一键升级**：下载新版解压，双击 **`Install.bat`** 回车即可，会自动保留原有 `config.lua` 并清理旧版浮窗文件。
 - **手动覆盖**：用新版 `ue4ss\` 覆盖到 `Astro\Binaries\Win64\`（**改过 `config.lua` 请先备份或跳过该文件**）。从 `v0.6.x` 升级可顺手删掉旧文件：`StartOverlay.vbs`、`overlay.ps1`、`status.txt`。
+- **老玩家留意（默认改为耗土）**：升级会保留你原来的 `config.lua`，但 `v0.9.0` 起默认改为**按原版消耗与收集土壤**。想继续像以前一样免土壤铺地的话，打开 `config.lua` 在 `return { ... }` 里补一行 `consumeSoil = false,` 就行（想在游戏里按键随时切，再加一行 `soilToggleKey = "END",`）。
 
 ---
 
@@ -132,6 +134,8 @@ Astro\Binaries\Win64\
 - `toggleKey`：开关球面整平按键（默认 `"INS"`）
 - `lockRadiusKey`：锁高 / 解锁按键（默认 `"HOME"`）
 - `dumpKey`：排错诊断导出按键（默认 `"PAGE_UP"`，设为 `""` 或 `false` 可彻底关闭防误触）
+- `consumeSoil`：`true`（默认，按原版填坑耗土、削坡攒土并顺带采矿）或 `false`（免土壤模式，不耗土不攒土，也不吸沿途杂矿）
+- `soilToggleKey`：游戏内切换土壤模式的快捷键（默认 `""` 不绑键防误触，需要时可填 `"END"` 等单键）
 
 > 支持常见单键别名（如 `Insert`、`Delete`、`PageUp`、`PageDown`、`Enter`、数字 `0`~`9`、`F1`~`F12` 及小键盘），**请避开原版占用的 `F6` / `F7`**。改完重启游戏生效；若你在 `UE4SS-settings.ini` 开启了 `EnableHotReloadSystem = 1`，也可游戏内按一次 `Ctrl + R` 热重载。
 
@@ -148,7 +152,7 @@ Astro\Binaries\Win64\
 ## 注意事项与常见问题
 
 - **使用前先备份存档**：整平后的地形改动会正常写入存档，使用任何插件前都建议顺手备份（Steam 存档通常在 `%LocalAppData%\Astro\Saved\SaveGames\`）。
-- **土壤罐机制**：当前版本球面整平暂不消耗、也不产出背包土壤罐里的土壤。
+- **土壤罐与采矿规则**：默认开启土壤消耗——生存模式下填低处扣土壤罐、削高处往罐里攒土并顺带采集表层矿物与有机；背包没带罐子或土用光时，只能削平高处攒土，不会凭空填平坑洼（创造模式不受限制）。若想无消耗铺广场、也不想沿途把有机和杂矿吸满背包，在 `config.lua` 里把 `consumeSoil` 改成 `false`（或给 `soilToggleKey` 绑个键在游戏内切换）即可。
 - **地形分析仪配色小技巧**：装上吸满颜色并开启的地形分析仪时，若中途普通挖过土，先关闭球面整平，用原版 `Ctrl`（整平）或 `Alt`（堆土）轻点一下地面刷出颜色，再按 `Insert` 开启球面整平即可继续铺出对应彩色。
 - **按 `Insert` 没反应？** 确认游戏启动后 `ue4ss\UE4SS.log` 有更新、已按住 `Ctrl` 处于整平模式，并检查输入法或键盘 `Fn` 锁。若换星或切档后高度异常，手动按一次 `Home` 解锁重采样即可。
 - **兼容性**：正常兼容 `.pak` 类 Mod 与多数其他 UE4SS Mod（留意按键冲突）；请勿与其他修改地形工具整平逻辑的 Mod/修改器同时开启；`dwmapi.dll` 可能与同名代理注入工具（如部分 ReShade 配置）冲突。
@@ -173,4 +177,4 @@ Astro\Binaries\Win64\
 
 - **作者与协作**：[@c-jj55](https://github.com/c-jj55)，本项目由 **AI 辅助开发**（Antigravity & Gemini）完成，全部代码纯文本公开并已在实机验证。
 - **随缘维护**：源于个人自用需求，不承诺第一时间跟进《Astroneer》后续大版本更新；若失效或你有更好的想法，欢迎直接 **Fork** 或提 **PR**。
-- **开源与致谢**：基于 [MIT License](LICENSE) 开源；感谢 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) 提供运行时脚本框架；特别感谢 Nexus Mods 玩家 **Kotbuz** 反馈并协助定位 `v0.8.1` 的地形硬度与材质问题。
+- **开源与致谢**：基于 [MIT License](LICENSE) 开源；感谢 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) 提供运行时脚本框架；感谢 Nexus Mods 玩家 **Kotbuz**（反馈并协助定位 `v0.8.1` 地形硬度与材质问题）与 **alpe12**（建议 `v0.9.0` 土壤消耗与免土切换选项）。

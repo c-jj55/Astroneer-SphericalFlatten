@@ -6,10 +6,11 @@
 --   Insert (INS)  开关连续等高球面整平（默认关闭）
 --   Home          锁定/解锁当前基准海拔半径 R
 --   PageUp        导出 DeformTool / AstroPlayerController / SolarBody / DeformationParamsT2 反射诊断日志
+--   (可选)        可在 config.lua 中调整 consumeSoil 开关免土壤模式，或为 soilToggleKey 绑定切换热键
 --   Ctrl+R        UE4SS 热重载 Lua 脚本（需在 UE4SS-settings.ini 开启 EnableHotReloadSystem = 1）
 
 local MOD_NAME = "SphericalFlatten"
-local MOD_VERSION = "0.8.1"
+local MOD_VERSION = "0.9.0"
 
 -- 客机联机 RPC 节流间隔（约 30Hz）、跨星球安全熔断阈值（100m = 10000cm）与日志轮转阈值（512KB）
 local CLIENT_SUBMIT_INTERVAL = 0.033
@@ -75,12 +76,14 @@ local LOG_PATH = MOD_DIR .. "SphericalFlatten.log"
 local DUMP_PATH = MOD_DIR .. "SphericalFlatten_dump.log"
 local CONFIG_PATH = MOD_DIR .. "config.lua"
 
--- 默认用户配置（仅 4 项极简参数）
+-- 默认用户配置（6 项极简参数）
 local DEFAULT_CONFIG = {
     language = "auto",
     toggleKey = "INS",
     lockRadiusKey = "HOME",
     dumpKey = "PAGE_UP",
+    consumeSoil = true,
+    soilToggleKey = "",
 }
 
 -- 运行时生效配置（由 LoadUserConfig 在纯 Lua 阶段填充，不触碰 UE UObject）
@@ -95,12 +98,17 @@ local Config = {
     dumpKeyName = DEFAULT_CONFIG.dumpKey,
     dumpKeyDisplay = "PageUp",
     dumpKeyCode = nil,
+    consumeSoil = DEFAULT_CONFIG.consumeSoil,
+    soilToggleKeyName = DEFAULT_CONFIG.soilToggleKey,
+    soilToggleKeyDisplay = "Disabled",
+    soilToggleKeyCode = nil,
     warnings = {},
 }
 
 -- 全局状态（使用表收拢，便于热重载时清晰重置）
 local State = {
     enabled = false,           -- Insert 总开关
+    consumeSoil = DEFAULT_CONFIG.consumeSoil, -- 是否遵循原版泥土消耗与收集
     radiusLocked = false,      -- Home 是否锁定基准海拔
     lockedRadius = nil,        -- 锁定的球心距离 R（厘米，UE 单位）
     strokeRadius = nil,        -- 单笔划临时基准半径 R
@@ -124,6 +132,7 @@ local State = {
     deformStructInspected = false, -- 是否已经检查过 /Script/Terrain2.DeformationParamsT2 字段结构
     deformStructFields = {},       -- 字段名 -> 类型名映射（仅填充真实存在的字段，防 UE4SS 报错）
     deformStructFieldCount = 0,    -- 探测到的真实字段数量
+    instigatorTargetClass = nil,   -- 反射探测到的 Instigator 目标类（区分 AActor vs UDeformEventReceiver）
     deformSeq = 0,                 -- 主动调用 DoDeformation 的递增序列号
     lastActiveDeformClock = 0,     -- 上次主动调用 DoDeformation 的时间戳（用于估算 dt）
     activeDeformLogCount = 0,      -- 调试计数：记录前 10 次主动 DoDeformation 调用详情
@@ -321,6 +330,25 @@ local function FormatKeyDisplay(canonical)
     return KEY_DISPLAY_NAMES[canonical] or canonical
 end
 
+local function NormalizeBoolConfig(fieldName, rawVal, defaultVal, warnings)
+    if rawVal == nil then
+        return defaultVal
+    end
+    if type(rawVal) == "boolean" then
+        return rawVal
+    end
+    if type(rawVal) == "string" then
+        local s = TrimString(rawVal):lower()
+        if s == "true" or s == "1" or s == "yes" or s == "on" then
+            return true
+        elseif s == "false" or s == "0" or s == "no" or s == "off" then
+            return false
+        end
+    end
+    table.insert(warnings, string.format("Invalid %s '%s', fallback to %s", fieldName, tostring(rawVal), tostring(defaultVal)))
+    return defaultVal
+end
+
 local function NormalizeLanguageConfig(rawVal, warnings)
     if rawVal == nil then
         return DEFAULT_CONFIG.language
@@ -435,6 +463,8 @@ local function LoadUserConfig()
     local toggleName, toggleDisplay, toggleCode = ResolveKeyConfig("toggleKey", rawCfg.toggleKey, DEFAULT_CONFIG.toggleKey, false, warnings)
     local lockName, lockDisplay, lockCode = ResolveKeyConfig("lockRadiusKey", rawCfg.lockRadiusKey, DEFAULT_CONFIG.lockRadiusKey, false, warnings)
     local dumpName, dumpDisplay, dumpCode = ResolveKeyConfig("dumpKey", rawCfg.dumpKey, DEFAULT_CONFIG.dumpKey, true, warnings)
+    local consumeSoil = NormalizeBoolConfig("consumeSoil", rawCfg.consumeSoil, DEFAULT_CONFIG.consumeSoil, warnings)
+    local soilKeyName, soilKeyDisplay, soilKeyCode = ResolveKeyConfig("soilToggleKey", rawCfg.soilToggleKey, DEFAULT_CONFIG.soilToggleKey, true, warnings)
 
     -- 重复绑定检测（仅警告，不崩溃）
     local seen = {}
@@ -442,6 +472,7 @@ local function LoadUserConfig()
         { label = "toggleKey", name = toggleName },
         { label = "lockRadiusKey", name = lockName },
         { label = "dumpKey", name = dumpName },
+        { label = "soilToggleKey", name = soilKeyName },
     }) do
         if item.name ~= "" then
             if seen[item.name] then
@@ -462,7 +493,13 @@ local function LoadUserConfig()
     Config.dumpKeyName = dumpName
     Config.dumpKeyDisplay = dumpDisplay
     Config.dumpKeyCode = dumpCode
+    Config.consumeSoil = consumeSoil
+    Config.soilToggleKeyName = soilKeyName
+    Config.soilToggleKeyDisplay = soilKeyDisplay
+    Config.soilToggleKeyCode = soilKeyCode
     Config.warnings = warnings
+
+    State.consumeSoil = consumeSoil
 end
 
 -- ============================================================
@@ -992,6 +1029,25 @@ local function InspectDeformationParamsStruct(force)
                     fields[pName] = pType
                     table.insert(list, pName .. ":" .. pType)
                 end
+                if pName == "Instigator" and State.instigatorTargetClass == nil then
+                    pcall(function()
+                        if prop.GetPropertyClass then
+                            local pcObj = prop:GetPropertyClass()
+                            if IsValidUObject(pcObj) then
+                                local cName = nil
+                                pcall(function() cName = pcObj:GetFName():ToString() end)
+                                if not cName or cName == "" then
+                                    cName = SafeGetFullName(pcObj)
+                                end
+                                if cName and cName ~= "" and cName ~= "<invalid>" then
+                                    State.instigatorTargetClass = cName
+                                    Log("DeformationParamsT2.Instigator 目标类型: " .. tostring(cName),
+                                        "Instigator class: " .. tostring(cName))
+                                end
+                            end
+                        end
+                    end)
+                end
             end)
         end)
         if okEach and #list > 0 then
@@ -1114,7 +1170,111 @@ local function GetAstroGameState(pc)
     return nil
 end
 
-local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos, newNormal, opNum, dt)
+-- 根据泥土消耗开关与反射类型解析 DeformationParamsT2.Instigator
+local function ResolveDeformInstigator(tool, pawn, useToolInstigator)
+    if not useToolInstigator then
+        if IsValidUObject(pawn) then
+            return pawn, "pawn"
+        end
+        return nil, "none"
+    end
+
+    if type(State.instigatorTargetClass) == "string" and State.instigatorTargetClass:find("DeformEventReceiver") then
+        local okRecv, recv = pcall(function() return tool.EventReceiver end)
+        if okRecv and IsValidUObject(recv) then
+            return recv, "receiver"
+        end
+    end
+
+    if IsValidUObject(tool) then
+        return tool, "tool"
+    end
+    if IsValidUObject(pawn) then
+        return pawn, "pawn_fallback"
+    end
+    return nil, "none"
+end
+
+-- 安全检测当前存档是否处于创造模式
+local function IsCreativeModeActiveSafe(gs)
+    if not IsValidUObject(gs) then
+        return false
+    end
+    local okFn, valFn = pcall(function()
+        if gs.IsCreativeModeActive then
+            return gs:IsCreativeModeActive()
+        end
+        return nil
+    end)
+    if okFn and type(valFn) == "boolean" then
+        return valFn
+    end
+    local okProp, valProp = pcall(function()
+        return gs.bCreativeModeActive
+    end)
+    if okProp and type(valProp) == "boolean" then
+        return valProp
+    end
+    return false
+end
+
+-- 创造模式下同步游戏原版「变形时不收集资源」设置
+local function IsCreativeNoResourceCollection(controller)
+    if not IsValidUObject(controller) then
+        return false
+    end
+    local okFn, val = pcall(function()
+        if controller.IsCreativeCollectResourcesWhileDeformingDisabled then
+            return controller:IsCreativeCollectResourcesWhileDeformingDisabled()
+        end
+        return false
+    end)
+    return okFn and val == true
+end
+
+-- 生存模式下刷新土壤罐缓存并判断是否有足够土壤用于填洼整平
+local function HasSoilForAdditiveFlatten(tool)
+    if not IsValidUObject(tool) then
+        return false, nil
+    end
+
+    -- 拦截 HandleTerrainTool 后原版可能未自动刷新储备状态，先主动刷新一次
+    pcall(function()
+        if tool.DetermineSedimentTankAmount then
+            tool:DetermineSedimentTankAmount()
+        end
+    end)
+
+    local sedAvail = nil
+    pcall(function()
+        if tool.GetSedimentAvailable then
+            sedAvail = SafeToNumber(tool:GetSedimentAvailable())
+        end
+    end)
+    if sedAvail == nil then
+        pcall(function()
+            sedAvail = SafeToNumber(tool.TotalSedimentAvailable)
+        end)
+    end
+
+    local okRes, hasRes = pcall(function()
+        if tool.HasTankReservesNecessaryToAdditivelyDeform then
+            return tool:HasTankReservesNecessaryToAdditivelyDeform()
+        end
+        return nil
+    end)
+    if okRes and type(hasRes) == "boolean" then
+        return hasRes, sedAvail
+    end
+
+    if type(sedAvail) == "number" then
+        return (sedAvail > 0.0001), sedAvail
+    end
+    -- 反射意外缺失时保守放行，避免整平完全失效
+    return true, nil
+end
+
+local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos, newNormal, effectiveOp, dt, useToolInstigator, noResourceCollection)
     local useAllDefaults = (fieldCount == 0)
     local function Has(name)
         return useAllDefaults or (fieldsMap[name] ~= nil)
@@ -1148,10 +1308,10 @@ local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos,
         end
     end)
 
-    -- 实测原版默认中性灰土材质索引为 128（HardnessLevel=0）；FlattenSubtractOnly(7) 对齐原版传 -1；
+    -- 实测原版默认中性灰土材质索引为 128（HardnessLevel=0）；FlattenSubtractOnly(7)（含空罐降级）对齐原版传 -1；
     -- 其余填土整平优先复用地形枪当前有效材质索引（兼容地形分析仪/选色），跨星球/切档残留期与无效值回退 128
     local materialIndex = 128
-    if opNum == 7 then
+    if effectiveOp == 7 then
         materialIndex = -1
     else
         pcall(function()
@@ -1166,15 +1326,17 @@ local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos,
         end)
     end
 
+    local instObj, instTag = ResolveDeformInstigator(tool, pawn, useToolInstigator)
+
     State.deformSeq = State.deformSeq + 1
     local t = {}
 
-    if Has("Instigator") and IsValidUObject(pawn) then t.Instigator = pawn end
+    if Has("Instigator") and IsValidUObject(instObj) then t.Instigator = instObj end
     if Has("Location") then t.Location = { X = newPos.X, Y = newPos.Y, Z = newPos.Z } end
     if Has("Center") then t.Center = { X = newPos.X, Y = newPos.Y, Z = newPos.Z } end
     if Has("Normal") then t.Normal = { X = newNormal.X, Y = newNormal.Y, Z = newNormal.Z } end
     if Has("DeformationNormal") then t.DeformationNormal = { X = newNormal.X, Y = newNormal.Y, Z = newNormal.Z } end
-    if Has("Operation") then t.Operation = opNum end
+    if Has("Operation") then t.Operation = effectiveOp end
     if Has("Shape") then t.Shape = 0 end
     if Has("Scale") then t.Scale = scale end
     if Has("Intensity") then t.Intensity = intensity end
@@ -1183,13 +1345,13 @@ local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos,
     if Has("SequenceNumber") then t.SequenceNumber = (State.deformSeq % 65535) + 1 end
     if Has("MaterialIndex") then t.MaterialIndex = materialIndex end
     if Has("ForceRemoveDecorators") then t.ForceRemoveDecorators = false end
-    if Has("CreativeModeNoResourceCollection") then t.CreativeModeNoResourceCollection = false end
+    if Has("CreativeModeNoResourceCollection") then t.CreativeModeNoResourceCollection = (noResourceCollection == true) end
     if Has("bUseAlternatePolygonization") then t.bUseAlternatePolygonization = false end
     if Has("bEasyUnbury") then t.bEasyUnbury = false end
     if Has("bForceUnburyWithNoDeformationEvent") then t.bForceUnburyWithNoDeformationEvent = false end
     if Has("AutoCreateResourceEfficiency") then t.AutoCreateResourceEfficiency = 0.0 end
 
-    return t, scale, intensity, hardness
+    return t, scale, intensity, hardness, instTag
 end
 
 -- ============================================================
@@ -1529,6 +1691,14 @@ local TOAST_TEXT = {
         zh = { "反射诊断已导出", "已保存至 SphericalFlatten_dump.log" },
         en = { "Reflection Dump Saved", "Saved to SphericalFlatten_dump.log" },
     },
+    soil_on = {
+        zh = { "土壤消耗：已开启", "按原版规则耗土、攒土与采矿" },
+        en = { "Soil Use: ON", "Vanilla soil use & resource collection" },
+    },
+    soil_off = {
+        zh = { "土壤消耗：已关闭", "免土壤模式（不耗土、不吸杂矿）" },
+        en = { "Soil Use: OFF", "Free soil mode (no soil used or collected)" },
+    },
 }
 
 ShowLocalizedToast = function(msgKey, badgeColor, soundEvent, pc, ...)
@@ -1820,12 +1990,33 @@ local function SetupHooks()
                         State.lastActiveDeformClock = now
                     end
 
-                    local deformParams = BuildDeformParamsTable(
-                        fieldsMap, fieldCount, tool, pawn, newPos, newNormal, opNum, dt
+                    local effectiveOp = opNum
+                    local useToolInstigator = (State.consumeSoil == true)
+                    local noResourceCollection = false
+                    local sedAvail = nil
+
+                    if useToolInstigator then
+                        local isCreative = IsCreativeModeActiveSafe(gs)
+                        if isCreative then
+                            noResourceCollection = IsCreativeNoResourceCollection(controller)
+                        else
+                            local hasSoil
+                            hasSoil, sedAvail = HasSoilForAdditiveFlatten(tool)
+                            if not hasSoil then
+                                if opNum == 2 then
+                                    -- 原版生存空罐手感：仅削高攒土、不凭空填洼
+                                    effectiveOp = 7
+                                elseif opNum == 8 then
+                                    -- 纯填土整平在无土时直接跳过提交（原版提交已屏蔽）
+                                    return
+                                end
+                            end
+                        end
+                    end
+
+                    local deformParams, scale, intensity, hardness, instTag = BuildDeformParamsTable(
+                        fieldsMap, fieldCount, tool, pawn, newPos, newNormal, effectiveOp, dt, useToolInstigator, noResourceCollection
                     )
-                    local scale = deformParams.Scale or 0
-                    local intensity = deformParams.Intensity or 0
-                    local hardness = deformParams.HardnessPenetration or 0
 
                     local okCall, errCall = false, "no_target"
                     local localOk, rpcOk = false, false
@@ -1890,27 +2081,30 @@ local function SetupHooks()
                     if okCall then
                         if State.activeDeformLogCount < 10 then
                             State.activeDeformLogCount = State.activeDeformLogCount + 1
-                            local opName = DEFORM_TYPE_NAMES[opNum] or tostring(opNum)
+                            local opName = DEFORM_TYPE_NAMES[effectiveOp] or tostring(effectiveOp)
+                            local sedStr = (type(sedAvail) == "number") and string.format("%.3f", sedAvail) or "n/a"
                             Log(string.format(
-                                "主动 %s #%d [%s] ok=%s(L:%s R:%s) suppress=%s(%s) | d=%.2f->R=%.2f dt=%.3f s=%.1f i=%.2f h=%d mat=%s seq=%s | pos=%s n=%s | tool(%s/%s) hit(%s/%s)",
+                                "主动 %s #%d [%s] ok=%s(L:%s R:%s) suppress=%s(%s) | soil=%s effOp=%d sed=%s inst=%s | d=%.2f->R=%.2f dt=%.3f s=%.1f i=%.2f h=%d mat=%s seq=%s | pos=%s n=%s | tool(%s/%s) hit(%s/%s)",
                                 callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
                                 tostring(okSuppress), tostring(errSuppress),
+                                tostring(useToolInstigator), effectiveOp, sedStr, tostring(instTag),
                                 d, targetR, dt, scale, intensity, hardness, tostring(deformParams.MaterialIndex), tostring(deformParams.SequenceNumber),
                                 FormatVec(newPos), FormatVec(newNormal),
                                 tostring(okToolL), tostring(okToolN),
                                 tostring(okHitIP), tostring(okHitIN)
                             ), string.format(
-                                "%s #%d [%s] ok=%s(L:%s R:%s) dt=%.3f mat=%s",
-                                callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk), dt, tostring(deformParams.MaterialIndex)
+                                "%s #%d [%s] ok=%s(L:%s R:%s) soil=%s effOp=%d sed=%s inst=%s dt=%.3f mat=%s",
+                                callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
+                                tostring(useToolInstigator), effectiveOp, sedStr, tostring(instTag), dt, tostring(deformParams.MaterialIndex)
                             ))
                         end
                     elseif (now - State.lastErrorLogClock) >= 2.0 then
                         State.lastErrorLogClock = now
-                        local opName = DEFORM_TYPE_NAMES[opNum] or tostring(opNum)
+                        local opName = DEFORM_TYPE_NAMES[effectiveOp] or tostring(effectiveOp)
                         Log(string.format(
-                            "主动变形失败 %s [%s] err=%s (L:%s R:%s) | d=%.2f->R=%.2f dt=%.3f seq=%s",
+                            "主动变形失败 %s [%s] err=%s (L:%s R:%s) | soil=%s effOp=%d inst=%s d=%.2f->R=%.2f dt=%.3f seq=%s",
                             callPath, opName, tostring(errCall), tostring(localOk), tostring(rpcOk),
-                            d, targetR, dt, tostring(deformParams.SequenceNumber)
+                            tostring(useToolInstigator), effectiveOp, tostring(instTag), d, targetR, dt, tostring(deformParams.SequenceNumber)
                         ), string.format(
                             "FAIL %s [%s] err=%s",
                             callPath, opName, tostring(errCall)
@@ -2022,6 +2216,26 @@ local function ToggleRadiusLock()
     end)
 end
 
+local function ToggleSoilConsumption()
+    if not CheckKeyDebounce("soil") then return end
+    ExecuteInGameThread(function()
+        SetupHooks()
+        local pc = GetLocalPlayerController()
+        GetAstroGameState(pc)
+        State.consumeSoil = not State.consumeSoil
+        State.activeDeformLogCount = 0
+        if State.consumeSoil then
+            Log(string.format("土壤消耗模式已【开启】(%s)：按原版耗土、攒土与采矿", Config.soilToggleKeyDisplay),
+                string.format("Soil consumption: ON (%s)", Config.soilToggleKeyDisplay))
+            ShowLocalizedToast("soil_on", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc)
+        else
+            Log(string.format("土壤消耗模式已【关闭】(%s)：免土壤模式（不耗土、不吸杂矿）", Config.soilToggleKeyDisplay),
+                string.format("Soil consumption: OFF (%s)", Config.soilToggleKeyDisplay))
+            ShowLocalizedToast("soil_off", ASTRO_COLOR.GoldenYellow, ASTRO_SOUND.Disable, pc)
+        end
+    end)
+end
+
 local function TriggerReflectionDump()
     if not CheckKeyDebounce("dump") then return end
     ExecuteInGameThread(function()
@@ -2036,11 +2250,13 @@ end
 -- ============================================================
 RotateLogIfNeeded()
 LoadUserConfig()
-Log(string.format("%s v%s 已加载 | lang=%s | %s=开关 %s=锁高 %s=反射导出 | 日志: %s",
+Log(string.format("%s v%s 已加载 | lang=%s | soil=%s soilKey=%s | %s=开关 %s=锁高 %s=反射导出 | 日志: %s",
     MOD_NAME, MOD_VERSION, Config.language,
+    tostring(Config.consumeSoil), Config.soilToggleKeyDisplay,
     Config.toggleKeyDisplay, Config.lockRadiusKeyDisplay, Config.dumpKeyDisplay, LOG_PATH),
-    string.format("Loaded v%s (lang=%s, Toggle=%s, Lock=%s, Dump=%s)",
+    string.format("Loaded v%s (lang=%s, soil=%s, soilKey=%s, Toggle=%s, Lock=%s, Dump=%s)",
         MOD_VERSION, Config.language,
+        tostring(Config.consumeSoil), Config.soilToggleKeyDisplay,
         Config.toggleKeyDisplay, Config.lockRadiusKeyDisplay, Config.dumpKeyDisplay))
 for _, w in ipairs(Config.warnings) do
     Log("配置提示: " .. w, "Config WARN: " .. w)
@@ -2057,6 +2273,9 @@ if Config.lockRadiusKeyCode ~= nil then
 end
 if Config.dumpKeyCode ~= nil then
     pcall(RegisterKeyBind, Config.dumpKeyCode, TriggerReflectionDump)
+end
+if Config.soilToggleKeyCode ~= nil then
+    pcall(RegisterKeyBind, Config.soilToggleKeyCode, ToggleSoilConsumption)
 end
 
 -- 兼容存档中途按 Ctrl+R 热重载：初始化时静默建立一次当前 GameState 基准（不再挂全局 NotifyOnNewObject）

@@ -22,4 +22,12 @@ return {
 
     -- 导出反射诊断日志（单键，设为 "" 可禁用）/ Dump reflection log (single key, "" to disable)
     dumpKey = "PAGE_UP",
+
+    -- 球面整平时是否按原版消耗与收集土壤（true = 原版耗土/攒土，false = 免土壤模式）
+    -- Use & collect soil like vanilla while flattening (true = vanilla soil, false = free soil)
+    consumeSoil = true,
+
+    -- 游戏内切换土壤模式的快捷键（默认 "" 不绑键防误触，需要时可填 "END" 等单键）
+    -- Optional hotkey to toggle soil mode in-game ("" = disabled by default, e.g. "END")
+    soilToggleKey = "",
 }
