@@ -115,9 +115,13 @@ local State = {
     lastDeformClock = 0,       -- 上次整平调用的 os.clock()，用于未锁高时超时自动新起笔划
     lastAimLocation = nil,     -- 最近一次采集到的地形工具目标点 {X, Y, Z}
     lastAimClock = 0,          -- 最近目标点时间戳
+    lastIdleSampleClock = -10, -- 关闭态/非整平态低频解包采样时间戳（0.15s，直击高频 p:get() GC 压力）
     lastPlanetCenter = nil,        -- 最近缓存的球心 {X, Y, Z}
     lastPlanetName = nil,          -- 最近所在星球名称
+    lastPlanetAddr = nil,          -- 最近所在星球 UObject 地址缓存（消除每帧 GetFullName 字符串拼接）
+    lastPlanetRefreshClock = -10,  -- 上次读取星球球心坐标的时间戳
     brushMaterialStale = false,    -- 跨星球/切档后暂不信任旧星球残留的 BrushMaterialIndex，待原版操作刷新后恢复
+    staleBrushMaterialValue = nil, -- 跨星前残留的旧材质索引值（用于识别创造模式选色切换后解除残留锁定）
     lastPlanetScanClock = -10,     -- GetPlanetCenter 兜底 FindAllOf 冷却时间戳（0.5s）
     inSelfDeformCall = false,      -- 主动调用 DoDeformation / ServerDoDeformation 重入守卫
     sawServerRpcInThisCall = false, -- 客机预测时检测游戏内部是否已自动发送 ServerDoDeformation
@@ -132,7 +136,6 @@ local State = {
     deformStructInspected = false, -- 是否已经检查过 /Script/Terrain2.DeformationParamsT2 字段结构
     deformStructFields = {},       -- 字段名 -> 类型名映射（仅填充真实存在的字段，防 UE4SS 报错）
     deformStructFieldCount = 0,    -- 探测到的真实字段数量
-    instigatorTargetClass = nil,   -- 反射探测到的 Instigator 目标类（区分 AActor vs UDeformEventReceiver）
     deformSeq = 0,                 -- 主动调用 DoDeformation 的递增序列号
     lastActiveDeformClock = 0,     -- 上次主动调用 DoDeformation 的时间戳（用于估算 dt）
     activeDeformLogCount = 0,      -- 调试计数：记录前 10 次主动 DoDeformation 调用详情
@@ -466,17 +469,30 @@ local function LoadUserConfig()
     local consumeSoil = NormalizeBoolConfig("consumeSoil", rawCfg.consumeSoil, DEFAULT_CONFIG.consumeSoil, warnings)
     local soilKeyName, soilKeyDisplay, soilKeyCode = ResolveKeyConfig("soilToggleKey", rawCfg.soilToggleKey, DEFAULT_CONFIG.soilToggleKey, true, warnings)
 
-    -- 重复绑定检测（仅警告，不崩溃）
+    -- 检查未知配置键名（帮助老玩家升级手动补写时发现拼写或大小写错误）
+    if type(rawCfg) == "table" then
+        for k, _ in pairs(rawCfg) do
+            if DEFAULT_CONFIG[k] == nil then
+                table.insert(warnings, string.format("Unknown config key '%s' ignored (check spelling/case)", tostring(k)))
+            end
+        end
+    end
+
+    -- 重复绑定检测（按优先级 toggleKey -> lockRadiusKey -> soilToggleKey -> dumpKey，冲突时自动禁用后一项防双绑）
+    local keyEntries = {
+        { label = "toggleKey",     name = toggleName,  display = toggleDisplay,  code = toggleCode },
+        { label = "lockRadiusKey", name = lockName,    display = lockDisplay,    code = lockCode },
+        { label = "soilToggleKey", name = soilKeyName, display = soilKeyDisplay, code = soilKeyCode },
+        { label = "dumpKey",       name = dumpName,    display = dumpDisplay,    code = dumpCode },
+    }
     local seen = {}
-    for _, item in ipairs({
-        { label = "toggleKey", name = toggleName },
-        { label = "lockRadiusKey", name = lockName },
-        { label = "dumpKey", name = dumpName },
-        { label = "soilToggleKey", name = soilKeyName },
-    }) do
+    for _, item in ipairs(keyEntries) do
         if item.name ~= "" then
             if seen[item.name] then
-                table.insert(warnings, string.format("Duplicate key '%s' bound to %s and %s", item.name, seen[item.name], item.label))
+                table.insert(warnings, string.format("Duplicate key '%s' bound to %s and %s (disabled %s)", item.name, seen[item.name], item.label, item.label))
+                item.name = ""
+                item.display = "Disabled"
+                item.code = nil
             else
                 seen[item.name] = item.label
             end
@@ -484,48 +500,110 @@ local function LoadUserConfig()
     end
 
     Config.language = lang
-    Config.toggleKeyName = toggleName
-    Config.toggleKeyDisplay = toggleDisplay
-    Config.toggleKeyCode = toggleCode
-    Config.lockRadiusKeyName = lockName
-    Config.lockRadiusKeyDisplay = lockDisplay
-    Config.lockRadiusKeyCode = lockCode
-    Config.dumpKeyName = dumpName
-    Config.dumpKeyDisplay = dumpDisplay
-    Config.dumpKeyCode = dumpCode
+    Config.toggleKeyName = keyEntries[1].name
+    Config.toggleKeyDisplay = keyEntries[1].display
+    Config.toggleKeyCode = keyEntries[1].code
+    Config.lockRadiusKeyName = keyEntries[2].name
+    Config.lockRadiusKeyDisplay = keyEntries[2].display
+    Config.lockRadiusKeyCode = keyEntries[2].code
+    Config.soilToggleKeyName = keyEntries[3].name
+    Config.soilToggleKeyDisplay = keyEntries[3].display
+    Config.soilToggleKeyCode = keyEntries[3].code
+    Config.dumpKeyName = keyEntries[4].name
+    Config.dumpKeyDisplay = keyEntries[4].display
+    Config.dumpKeyCode = keyEntries[4].code
     Config.consumeSoil = consumeSoil
-    Config.soilToggleKeyName = soilKeyName
-    Config.soilToggleKeyDisplay = soilKeyDisplay
-    Config.soilToggleKeyCode = soilKeyCode
     Config.warnings = warnings
 
     State.consumeSoil = consumeSoil
 end
 
 -- ============================================================
--- 通用安全工具
+-- 通用安全工具（热路径尽量使用具名函数 + pcall，消除高频闭包分配）
 -- ============================================================
+local VecWriteModeCache = {} -- 字段名 -> "inplace" 缓存，避免每帧重复回读校验
+
+local function CallIsValid(obj)
+    return obj:IsValid()
+end
+
+local function CallGetFullName(obj)
+    return obj:GetFullName()
+end
+
+local function CallGetAddress(obj)
+    return obj:GetAddress()
+end
+
+local function CallParamGet(p)
+    return p:get()
+end
+
+local function CallParamSet(p, v)
+    p:set(v)
+end
+
+local function ReadVecXYZRaw(vec)
+    return vec.X, vec.Y, vec.Z
+end
+
+local function ReadFieldRaw(container, fieldName)
+    return container[fieldName]
+end
+
+local function WriteVecInPlaceRaw(container, fieldName, x, y, z)
+    local f = container[fieldName]
+    f.X = x
+    f.Y = y
+    f.Z = z
+end
+
+local function WriteVecAssignRaw(container, fieldName, x, y, z)
+    container[fieldName] = { X = x, Y = y, Z = z }
+end
+
+local function CallIsLocalPC(pc)
+    if pc.IsLocalPlayerController then
+        return pc:IsLocalPlayerController()
+    end
+    return false
+end
+
 local function IsValidUObject(obj)
     if obj == nil then return false end
-    local ok, valid = pcall(function()
-        return obj:IsValid()
-    end)
+    local ok, valid = pcall(CallIsValid, obj)
     return ok and valid == true
 end
 
 local function SafeGetFullName(obj)
     if not IsValidUObject(obj) then return "<invalid>" end
-    local ok, name = pcall(function() return obj:GetFullName() end)
+    local ok, name = pcall(CallGetFullName, obj)
     if ok and name then return tostring(name) end
     return "<unknown>"
 end
 
-local function SafeReadVec(vec)
-    if vec == nil then return nil end
-    local ok, x, y, z = pcall(function()
-        return vec.X, vec.Y, vec.Z
-    end)
+local function SafeGetAddress(obj)
+    if not IsValidUObject(obj) then return nil end
+    local ok, addr = pcall(CallGetAddress, obj)
+    if ok and type(addr) == "number" and addr ~= 0 then
+        return addr
+    end
+    return nil
+end
+
+-- 标量读取向量（0 表分配、0 闭包）
+local function SafeReadVecXYZ(vec)
+    if vec == nil then return nil, nil, nil end
+    local ok, x, y, z = pcall(ReadVecXYZRaw, vec)
     if ok and type(x) == "number" and type(y) == "number" and type(z) == "number" then
+        return x, y, z
+    end
+    return nil, nil, nil
+end
+
+local function SafeReadVec(vec)
+    local x, y, z = SafeReadVecXYZ(vec)
+    if x ~= nil then
         return { X = x, Y = y, Z = z }
     end
     return nil
@@ -553,36 +631,50 @@ local function VecLen(a)
 end
 
 local function VecDist(a, b)
-    return VecLen(VecSub(a, b))
+    local dx = a.X - b.X
+    local dy = a.Y - b.Y
+    local dz = a.Z - b.Z
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
--- 安全写入 UE FVector 字段（优先原地修改 X/Y/Z，必要时通过表写回父对象）
+-- 安全写入 UE FVector 字段（首次回读确认后缓存 "inplace" 模式，避免热路径每帧回读分配）
 local function SafeWriteVecField(container, fieldName, targetVec)
-    local okInPlace = pcall(function()
-        local f = container[fieldName]
-        f.X = targetVec.X
-        f.Y = targetVec.Y
-        f.Z = targetVec.Z
-    end)
+    local tx, ty, tz = targetVec.X, targetVec.Y, targetVec.Z
 
-    -- 回读校验，确保确实写进了底层结构体内存（而非临时拷贝）
-    if okInPlace then
-        local check = nil
-        pcall(function() check = SafeReadVec(container[fieldName]) end)
-        if check and VecDist(check, targetVec) < 0.05 then
+    if VecWriteModeCache[fieldName] == "inplace" then
+        if pcall(WriteVecInPlaceRaw, container, fieldName, tx, ty, tz) then
             return true, "inplace"
+        end
+        VecWriteModeCache[fieldName] = nil
+    end
+
+    local okInPlace = pcall(WriteVecInPlaceRaw, container, fieldName, tx, ty, tz)
+    if okInPlace then
+        local okR, f = pcall(ReadFieldRaw, container, fieldName)
+        if okR and f ~= nil then
+            local cx, cy, cz = SafeReadVecXYZ(f)
+            if cx ~= nil then
+                local dx, dy, dz = cx - tx, cy - ty, cz - tz
+                if (dx * dx + dy * dy + dz * dz) < 0.0025 then
+                    VecWriteModeCache[fieldName] = "inplace"
+                    return true, "inplace"
+                end
+            end
         end
     end
 
     -- 备用方案：整表赋值写回
-    local okAssign = pcall(function()
-        container[fieldName] = { X = targetVec.X, Y = targetVec.Y, Z = targetVec.Z }
-    end)
+    local okAssign = pcall(WriteVecAssignRaw, container, fieldName, tx, ty, tz)
     if okAssign then
-        local check = nil
-        pcall(function() check = SafeReadVec(container[fieldName]) end)
-        if check and VecDist(check, targetVec) < 0.05 then
-            return true, "assign"
+        local okR, f = pcall(ReadFieldRaw, container, fieldName)
+        if okR and f ~= nil then
+            local cx, cy, cz = SafeReadVecXYZ(f)
+            if cx ~= nil then
+                local dx, dy, dz = cx - tx, cy - ty, cz - tz
+                if (dx * dx + dy * dy + dz * dz) < 0.0025 then
+                    return true, "assign"
+                end
+            end
         end
     end
 
@@ -591,17 +683,21 @@ end
 
 local function SafeToNumber(val)
     if type(val) == "number" then return val end
-    local ok, n = pcall(function() return tonumber(val) end)
+    if val == nil then return nil end
+    local ok, n = pcall(tonumber, val)
     if ok and type(n) == "number" then return n end
-    local okGet, inner = pcall(function() return val:get() end)
-    if okGet and type(inner) == "number" then return inner end
+    if type(val) == "userdata" then
+        local okGet, inner = pcall(CallParamGet, val)
+        if okGet and type(inner) == "number" then return inner end
+    end
     return nil
 end
 
 -- 兼容 UE4SS RemoteUnrealParam 解包
 local function UnwrapParam(p)
     if p == nil then return nil end
-    local ok, val = pcall(function() return p:get() end)
+    if type(p) ~= "userdata" then return p end
+    local ok, val = pcall(CallParamGet, p)
     if ok and val ~= nil then
         return val
     end
@@ -611,12 +707,7 @@ end
 -- 仅判断当前客户端本地玩家控制器，防止联机误改队友地形操作
 local function IsLocalController(pc)
     if not IsValidUObject(pc) then return false end
-    local ok, isLocal = pcall(function()
-        if pc.IsLocalPlayerController then
-            return pc:IsLocalPlayerController()
-        end
-        return false
-    end)
+    local ok, isLocal = pcall(CallIsLocalPC, pc)
     if ok then
         return isLocal == true
     end
@@ -746,9 +837,11 @@ local function HandlePlanetChange(newPlanetName, newCenter)
             "Planet changed -> reset stroke state")
         State.strokeRadius = nil
         State.lastAimLocation = nil
+        State.lastIdleSampleClock = -10
         State.lastClientSubmitClock = 0
         State.lastActiveDeformClock = 0
         State.brushMaterialStale = true
+        State.staleBrushMaterialValue = nil
         if State.radiusLocked then
             State.radiusLocked = false
             State.lockedRadius = nil
@@ -763,36 +856,48 @@ local function HandlePlanetChange(newPlanetName, newCenter)
     State.lastPlanetName = newPlanetName
 end
 
+local function ReadLocalSolarBodyRaw(pawn)
+    local b = pawn.LocalSolarBody
+    if not IsValidUObject(b) and pawn.GetLocalSolarBody then
+        b = pawn:GetLocalSolarBody()
+    end
+    return b
+end
+
 -- 获取当前所在星球球心 C（厘米）
 local function GetPlanetCenter(refPos, pc)
-    -- 优先级 1：从本地角色 LocalSolarBody 读取（每次实时校验 IsValid，不长期缓存 UObject 指针）
+    local now = os.clock()
+    -- 优先级 1：从本地角色 LocalSolarBody 读取（按 UObject 地址缓存，避免每帧 GetFullName 拼接）
     local pawn = GetLocalPawn(pc)
     if IsValidUObject(pawn) then
-        local okBody, body = pcall(function()
-            local b = pawn.LocalSolarBody
-            if not IsValidUObject(b) and pawn.GetLocalSolarBody then
-                b = pawn:GetLocalSolarBody()
-            end
-            return b
-        end)
+        local okBody, body = pcall(ReadLocalSolarBodyRaw, pawn)
         if okBody and IsValidUObject(body) then
+            local addr = SafeGetAddress(body)
+            if addr ~= nil and addr == State.lastPlanetAddr and State.lastPlanetCenter ~= nil and (now - State.lastPlanetRefreshClock) < 0.5 then
+                return State.lastPlanetCenter, State.lastPlanetName
+            end
             local c = GetSolarBodyCenterVec(body)
             if c then
-                local bName = SafeGetFullName(body)
-                HandlePlanetChange(bName, c)
-                return c, bName
+                State.lastPlanetRefreshClock = now
+                if addr == nil or addr ~= State.lastPlanetAddr or State.lastPlanetName == nil then
+                    local bName = SafeGetFullName(body)
+                    HandlePlanetChange(bName, c)
+                    State.lastPlanetAddr = addr
+                    return c, bName
+                end
+                State.lastPlanetCenter = c
+                return c, State.lastPlanetName
             end
         end
     end
 
     -- 优先级 2：遍历 AstroPlanet / SolarBody 挑选距离参考点最近的球体（加 0.5s 冷却限频避免每帧全表扫描）
-    local now = os.clock()
     if (now - State.lastPlanetScanClock) < 0.5 then
         return State.lastPlanetCenter, State.lastPlanetName
     end
     State.lastPlanetScanClock = now
 
-    local bestCenter, bestDist, bestName = nil, math.huge, nil
+    local bestCenter, bestDist, bestName, bestAddr = nil, math.huge, nil, nil
     for _, clsName in ipairs({ "AstroPlanet", "SolarBody" }) do
         local okList, list = pcall(FindAllOf, clsName)
         if okList and list then
@@ -808,10 +913,12 @@ local function GetPlanetCenter(refPos, pc)
                                     bestDist = d
                                     bestCenter = c
                                     bestName = fullName
+                                    bestAddr = SafeGetAddress(body)
                                 end
                             else
                                 bestCenter = c
                                 bestName = fullName
+                                bestAddr = SafeGetAddress(body)
                                 break
                             end
                         end
@@ -824,38 +931,72 @@ local function GetPlanetCenter(refPos, pc)
 
     if bestCenter then
         HandlePlanetChange(bestName, bestCenter)
+        State.lastPlanetAddr = bestAddr
+        State.lastPlanetRefreshClock = now
         return bestCenter, bestName
     end
 
     return State.lastPlanetCenter, State.lastPlanetName
 end
 
--- 采样用于 Home 锁高的当前目标位置（优先 toolHit 实时缓存，其次 tool.HitLocation，再其次 GetDeformLocation，最后回退玩家位置）
+-- 同步当前所在星球状态（供热键回调与热重载初始化提前触发跨星自动解锁）
+local function SyncCurrentPlanetState(pc)
+    local pawn = GetLocalPawn(pc)
+    if IsValidUObject(pawn) then
+        local pLoc = GetActorLocationVec(pawn)
+        GetPlanetCenter(pLoc, pc)
+    end
+end
+
+local function IsDeformToolActiveSafe(tool)
+    if not IsValidUObject(tool) then return false end
+    local okFn, active = pcall(function()
+        if tool.GetIsActive then
+            return tool:GetIsActive()
+        end
+        return nil
+    end)
+    if okFn and type(active) == "boolean" then
+        return active
+    end
+    local okProp, propVal = pcall(ReadFieldRaw, tool, "ToolActive")
+    if okProp and type(propVal) == "boolean" then
+        return propVal
+    end
+    return false
+end
+
+local MAX_AIM_DIST_CM = 10000.0
+
+-- 采样用于 Home 锁高的当前目标位置（优先 toolHit 实时缓存，其次已激活地形枪 HitLocation / GetDeformLocation，最后回退玩家位置）
 local function SampleAimLocation(pc)
     local now = os.clock()
-    -- 1. 若最近 1.5 秒内 HandleTerrainTool Hook 捕获过 toolHit 瞄准点，优先使用
+    local pawn = GetLocalPawn(pc)
+    local pawnLoc = GetActorLocationVec(pawn)
+
+    -- 1. 若最近 1.5 秒内 HandleTerrainTool Hook 捕获过 toolHit 瞄准点且距离角色合理（防跨星/传送过期缓存）
     if State.lastAimLocation and (now - State.lastAimClock) < 1.5 then
-        return State.lastAimLocation, "hook_cache"
+        if (not pawnLoc) or VecDist(State.lastAimLocation, pawnLoc) <= MAX_AIM_DIST_CM then
+            return State.lastAimLocation, "hook_cache"
+        end
     end
 
-    -- 2. 直接查询本地 DeformTool 的真实属性 HitLocation / 方法 GetDeformLocation
+    -- 2. 仅当本地 DeformTool 处于展开激活状态时才读取 HitLocation / GetDeformLocation，避免收枪跨星后读到旧星球坐标
     local tool = GetLocalDeformTool(pc)
-    if IsValidUObject(tool) then
+    if IsValidUObject(tool) and IsDeformToolActiveSafe(tool) then
         local okHit, hv = pcall(function() return SafeReadVec(tool.HitLocation) end)
-        if okHit and hv and VecLen(hv) > 1.0 then
+        if okHit and hv and VecLen(hv) > 1.0 and ((not pawnLoc) or VecDist(hv, pawnLoc) <= MAX_AIM_DIST_CM) then
             return hv, "DeformTool.HitLocation"
         end
         local okFn, fv = pcall(function() return SafeReadVec(tool:GetDeformLocation()) end)
-        if okFn and fv and VecLen(fv) > 1.0 then
+        if okFn and fv and VecLen(fv) > 1.0 and ((not pawnLoc) or VecDist(fv, pawnLoc) <= MAX_AIM_DIST_CM) then
             return fv, "DeformTool:GetDeformLocation"
         end
     end
 
     -- 3. 回退使用本地角色坐标
-    local pawn = GetLocalPawn(pc)
-    local pLoc = GetActorLocationVec(pawn)
-    if pLoc then
-        return pLoc, "Pawn:K2_GetActorLocation"
+    if pawnLoc then
+        return pawnLoc, "Pawn:K2_GetActorLocation"
     end
 
     return nil, "none"
@@ -1029,25 +1170,6 @@ local function InspectDeformationParamsStruct(force)
                     fields[pName] = pType
                     table.insert(list, pName .. ":" .. pType)
                 end
-                if pName == "Instigator" and State.instigatorTargetClass == nil then
-                    pcall(function()
-                        if prop.GetPropertyClass then
-                            local pcObj = prop:GetPropertyClass()
-                            if IsValidUObject(pcObj) then
-                                local cName = nil
-                                pcall(function() cName = pcObj:GetFName():ToString() end)
-                                if not cName or cName == "" then
-                                    cName = SafeGetFullName(pcObj)
-                                end
-                                if cName and cName ~= "" and cName ~= "<invalid>" then
-                                    State.instigatorTargetClass = cName
-                                    Log("DeformationParamsT2.Instigator 目标类型: " .. tostring(cName),
-                                        "Instigator class: " .. tostring(cName))
-                                end
-                            end
-                        end
-                    end)
-                end
             end)
         end)
         if okEach and #list > 0 then
@@ -1098,19 +1220,32 @@ local function NotifyGameStateObserved(gs)
     State.gameStateWasInvalidated = false
     State.lastGameStateName = gsName
     if changed then
+        State.enabled = false
         State.radiusLocked = false
         State.lockedRadius = nil
         State.strokeRadius = nil
         State.lastPlanetCenter = nil
         State.lastPlanetName = nil
+        State.lastPlanetAddr = nil
+        State.lastPlanetRefreshClock = -10
         State.lastAimLocation = nil
+        State.lastIdleSampleClock = -10
         State.lastClientSubmitClock = 0
         State.lastActiveDeformClock = 0
         State.inSelfDeformCall = false
         State.brushMaterialStale = true
+        State.staleBrushMaterialValue = nil
         State.cachedPC = nil
-        Log("检测到新 GameState，已重置星球缓存与海拔锁定状态",
-            "New GameState -> reset planet & altitude lock")
+        State.toastStatics = nil
+        State.toastDefaultIcon = nil
+        State.toastDbProbed = false
+        State.i18nLib = nil
+        State.lastDetectedLang = nil
+        State.activeDeformLogCount = 0
+        State.toastLogCount = 0
+        VecWriteModeCache = {}
+        Log("检测到新 GameState，已重置总开关、星球缓存与海拔锁定状态",
+            "New GameState -> reset toggle, planet & altitude lock")
     end
 end
 
@@ -1170,20 +1305,13 @@ local function GetAstroGameState(pc)
     return nil
 end
 
--- 根据泥土消耗开关与反射类型解析 DeformationParamsT2.Instigator
+-- 根据泥土消耗开关解析 DeformationParamsT2.Instigator（反射确认其为 WeakObjectProperty，实测传 tool 可正常结算土壤与采矿）
 local function ResolveDeformInstigator(tool, pawn, useToolInstigator)
     if not useToolInstigator then
         if IsValidUObject(pawn) then
             return pawn, "pawn"
         end
         return nil, "none"
-    end
-
-    if type(State.instigatorTargetClass) == "string" and State.instigatorTargetClass:find("DeformEventReceiver") then
-        local okRecv, recv = pcall(function() return tool.EventReceiver end)
-        if okRecv and IsValidUObject(recv) then
-            return recv, "receiver"
-        end
     end
 
     if IsValidUObject(tool) then
@@ -1209,9 +1337,7 @@ local function IsCreativeModeActiveSafe(gs)
     if okFn and type(valFn) == "boolean" then
         return valFn
     end
-    local okProp, valProp = pcall(function()
-        return gs.bCreativeModeActive
-    end)
+    local okProp, valProp = pcall(ReadFieldRaw, gs, "bCreativeModeActive")
     if okProp and type(valProp) == "boolean" then
         return valProp
     end
@@ -1232,38 +1358,86 @@ local function IsCreativeNoResourceCollection(controller)
     return okFn and val == true
 end
 
+-- 具名属性读取辅助（消除热路径闭包分配）
+local function CallDetermineSedimentTankAmount(tool)
+    if tool.DetermineSedimentTankAmount then
+        tool:DetermineSedimentTankAmount()
+    end
+end
+
+local function CallHasTankReserves(tool)
+    if tool.HasTankReservesNecessaryToAdditivelyDeform then
+        return tool:HasTankReservesNecessaryToAdditivelyDeform()
+    end
+    return nil
+end
+
+local function CallGetSedimentAvailable(tool)
+    if tool.GetSedimentAvailable then
+        return tool:GetSedimentAvailable()
+    end
+    return nil
+end
+
+local function ReadBrushScaleRaw(tool)
+    if tool.GetEffectiveBrushScale then
+        return tool:GetEffectiveBrushScale()
+    end
+    return tool.BaseBrushDeformationScale
+end
+
+local function ReadDeformIntensityRaw(tool)
+    if tool.GetEffectiveDeformationIntensity then
+        return tool:GetEffectiveDeformationIntensity()
+    end
+    return tool.BaseDeformationItensity
+end
+
+local function ReadHardnessTierRaw(tool)
+    if tool.AuthorityGetEffectiveHardnessTier then
+        return tool:AuthorityGetEffectiveHardnessTier()
+    end
+    return nil
+end
+
+local function ReadBrushMaterialRaw(tool)
+    return tool.BrushMaterialIndex
+end
+
 -- 生存模式下刷新土壤罐缓存并判断是否有足够土壤用于填洼整平
-local function HasSoilForAdditiveFlatten(tool)
+local function HasSoilForAdditiveFlatten(tool, needAmountForLog)
     if not IsValidUObject(tool) then
         return false, nil
     end
 
     -- 拦截 HandleTerrainTool 后原版可能未自动刷新储备状态，先主动刷新一次
-    pcall(function()
-        if tool.DetermineSedimentTankAmount then
-            tool:DetermineSedimentTankAmount()
-        end
-    end)
+    pcall(CallDetermineSedimentTankAmount, tool)
 
-    local sedAvail = nil
-    pcall(function()
-        if tool.GetSedimentAvailable then
-            sedAvail = SafeToNumber(tool:GetSedimentAvailable())
-        end
-    end)
-    if sedAvail == nil then
-        pcall(function()
-            sedAvail = SafeToNumber(tool.TotalSedimentAvailable)
-        end)
+    local okRes, hasRes = pcall(CallHasTankReserves, tool)
+    local isResBool = (okRes and type(hasRes) == "boolean")
+
+    -- 若储备状态明确充足且无需记录调试日志，跳过每帧 GetSedimentAvailable 反射
+    if isResBool and hasRes == true and not needAmountForLog then
+        return true, nil
     end
 
-    local okRes, hasRes = pcall(function()
-        if tool.HasTankReservesNecessaryToAdditivelyDeform then
-            return tool:HasTankReservesNecessaryToAdditivelyDeform()
+    local sedAvail = nil
+    local okSed, sedVal = pcall(CallGetSedimentAvailable, tool)
+    if okSed then
+        sedAvail = SafeToNumber(sedVal)
+    end
+    if sedAvail == nil then
+        local okProp, propVal = pcall(ReadFieldRaw, tool, "TotalSedimentAvailable")
+        if okProp then
+            sedAvail = SafeToNumber(propVal)
         end
-        return nil
-    end)
-    if okRes and type(hasRes) == "boolean" then
+    end
+
+    if isResBool then
+        -- 空罐恢复滞回兜底：若原版因 isUsing=false 暂未翻转储备标志但实测罐内余量 > 5%，放行填土整平
+        if hasRes == false and type(sedAvail) == "number" and sedAvail > 0.05 then
+            return true, sedAvail
+        end
         return hasRes, sedAvail
     end
 
@@ -1274,39 +1448,25 @@ local function HasSoilForAdditiveFlatten(tool)
     return true, nil
 end
 
+-- 预分配复用表，消除热路径每帧构建嵌套表造成的 Lua GC 抖动
+local ReusableLoc = { X = 0.0, Y = 0.0, Z = 0.0 }
+local ReusableNorm = { X = 0.0, Y = 0.0, Z = 0.0 }
+local ReusableDeformParams = {}
+
 local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos, newNormal, effectiveOp, dt, useToolInstigator, noResourceCollection)
     local useAllDefaults = (fieldCount == 0)
-    local function Has(name)
-        return useAllDefaults or (fieldsMap[name] ~= nil)
-    end
 
     local scale = 350.0
-    pcall(function()
-        if tool.GetEffectiveBrushScale then
-            local s = tool:GetEffectiveBrushScale()
-            if type(s) == "number" and s > 10.0 then scale = s end
-        elseif type(tool.BaseBrushDeformationScale) == "number" and tool.BaseBrushDeformationScale > 10.0 then
-            scale = tool.BaseBrushDeformationScale
-        end
-    end)
+    local okS, s = pcall(ReadBrushScaleRaw, tool)
+    if okS and type(s) == "number" and s > 10.0 then scale = s end
 
     local intensity = 0.5
-    pcall(function()
-        if tool.GetEffectiveDeformationIntensity then
-            local it = tool:GetEffectiveDeformationIntensity()
-            if type(it) == "number" and it > 0.0 then intensity = it end
-        elseif type(tool.BaseDeformationItensity) == "number" and tool.BaseDeformationItensity > 0.0 then
-            intensity = tool.BaseDeformationItensity
-        end
-    end)
+    local okI, it = pcall(ReadDeformIntensityRaw, tool)
+    if okI and type(it) == "number" and it > 0.0 then intensity = it end
 
     local hardness = 0
-    pcall(function()
-        if tool.AuthorityGetEffectiveHardnessTier then
-            local h = tool:AuthorityGetEffectiveHardnessTier()
-            if type(h) == "number" then hardness = math.floor(h) end
-        end
-    end)
+    local okH, h = pcall(ReadHardnessTierRaw, tool)
+    if okH and type(h) == "number" then hardness = math.floor(h) end
 
     -- 实测原版默认中性灰土材质索引为 128（HardnessLevel=0）；FlattenSubtractOnly(7)（含空罐降级）对齐原版传 -1；
     -- 其余填土整平优先复用地形枪当前有效材质索引（兼容地形分析仪/选色），跨星球/切档残留期与无效值回退 128
@@ -1314,42 +1474,65 @@ local function BuildDeformParamsTable(fieldsMap, fieldCount, tool, pawn, newPos,
     if effectiveOp == 7 then
         materialIndex = -1
     else
-        pcall(function()
-            local m = SafeToNumber(tool.BrushMaterialIndex)
-            if State.brushMaterialStale then
-                if m == nil or m < 0 or m > 32767 or math.floor(m) == 128 then
+        local okM, rawMat = pcall(ReadBrushMaterialRaw, tool)
+        local m = okM and SafeToNumber(rawMat) or nil
+        if State.brushMaterialStale then
+            if m == nil or m < 0 or m > 32767 then
+                State.brushMaterialStale = false
+                State.staleBrushMaterialValue = nil
+            else
+                local mi = math.floor(m)
+                if mi == 128 then
                     State.brushMaterialStale = false
+                    State.staleBrushMaterialValue = nil
+                elseif State.staleBrushMaterialValue == nil then
+                    State.staleBrushMaterialValue = mi
+                elseif mi ~= State.staleBrushMaterialValue then
+                    -- 检测到材质索引相较旧星残留值发生变化（如创造模式新选色），立即解除残留保护
+                    State.brushMaterialStale = false
+                    State.staleBrushMaterialValue = nil
+                    materialIndex = mi
                 end
-            elseif m ~= nil and m >= 0 and m <= 32767 then
-                materialIndex = math.floor(m)
             end
-        end)
+        elseif m ~= nil and m >= 0 and m <= 32767 then
+            materialIndex = math.floor(m)
+        end
     end
 
     local instObj, instTag = ResolveDeformInstigator(tool, pawn, useToolInstigator)
 
     State.deformSeq = State.deformSeq + 1
-    local t = {}
+    ReusableLoc.X = newPos.X
+    ReusableLoc.Y = newPos.Y
+    ReusableLoc.Z = newPos.Z
+    ReusableNorm.X = newNormal.X
+    ReusableNorm.Y = newNormal.Y
+    ReusableNorm.Z = newNormal.Z
 
-    if Has("Instigator") and IsValidUObject(instObj) then t.Instigator = instObj end
-    if Has("Location") then t.Location = { X = newPos.X, Y = newPos.Y, Z = newPos.Z } end
-    if Has("Center") then t.Center = { X = newPos.X, Y = newPos.Y, Z = newPos.Z } end
-    if Has("Normal") then t.Normal = { X = newNormal.X, Y = newNormal.Y, Z = newNormal.Z } end
-    if Has("DeformationNormal") then t.DeformationNormal = { X = newNormal.X, Y = newNormal.Y, Z = newNormal.Z } end
-    if Has("Operation") then t.Operation = effectiveOp end
-    if Has("Shape") then t.Shape = 0 end
-    if Has("Scale") then t.Scale = scale end
-    if Has("Intensity") then t.Intensity = intensity end
-    if Has("DeltaTime") then t.DeltaTime = dt end
-    if Has("HardnessPenetration") then t.HardnessPenetration = hardness end
-    if Has("SequenceNumber") then t.SequenceNumber = (State.deformSeq % 65535) + 1 end
-    if Has("MaterialIndex") then t.MaterialIndex = materialIndex end
-    if Has("ForceRemoveDecorators") then t.ForceRemoveDecorators = false end
-    if Has("CreativeModeNoResourceCollection") then t.CreativeModeNoResourceCollection = (noResourceCollection == true) end
-    if Has("bUseAlternatePolygonization") then t.bUseAlternatePolygonization = false end
-    if Has("bEasyUnbury") then t.bEasyUnbury = false end
-    if Has("bForceUnburyWithNoDeformationEvent") then t.bForceUnburyWithNoDeformationEvent = false end
-    if Has("AutoCreateResourceEfficiency") then t.AutoCreateResourceEfficiency = 0.0 end
+    local t = ReusableDeformParams
+    if (useAllDefaults or fieldsMap.Instigator ~= nil) and IsValidUObject(instObj) then
+        t.Instigator = instObj
+    else
+        t.Instigator = nil
+    end
+    if useAllDefaults or fieldsMap.Location ~= nil then t.Location = ReusableLoc end
+    if useAllDefaults or fieldsMap.Center ~= nil then t.Center = ReusableLoc end
+    if useAllDefaults or fieldsMap.Normal ~= nil then t.Normal = ReusableNorm end
+    if useAllDefaults or fieldsMap.DeformationNormal ~= nil then t.DeformationNormal = ReusableNorm end
+    if useAllDefaults or fieldsMap.Operation ~= nil then t.Operation = effectiveOp end
+    if useAllDefaults or fieldsMap.Shape ~= nil then t.Shape = 0 end
+    if useAllDefaults or fieldsMap.Scale ~= nil then t.Scale = scale end
+    if useAllDefaults or fieldsMap.Intensity ~= nil then t.Intensity = intensity end
+    if useAllDefaults or fieldsMap.DeltaTime ~= nil then t.DeltaTime = dt end
+    if useAllDefaults or fieldsMap.HardnessPenetration ~= nil then t.HardnessPenetration = hardness end
+    if useAllDefaults or fieldsMap.SequenceNumber ~= nil then t.SequenceNumber = (State.deformSeq % 65535) + 1 end
+    if useAllDefaults or fieldsMap.MaterialIndex ~= nil then t.MaterialIndex = materialIndex end
+    if useAllDefaults or fieldsMap.ForceRemoveDecorators ~= nil then t.ForceRemoveDecorators = false end
+    if useAllDefaults or fieldsMap.CreativeModeNoResourceCollection ~= nil then t.CreativeModeNoResourceCollection = (noResourceCollection == true) end
+    if useAllDefaults or fieldsMap.bUseAlternatePolygonization ~= nil then t.bUseAlternatePolygonization = false end
+    if useAllDefaults or fieldsMap.bEasyUnbury ~= nil then t.bEasyUnbury = false end
+    if useAllDefaults or fieldsMap.bForceUnburyWithNoDeformationEvent ~= nil then t.bForceUnburyWithNoDeformationEvent = false end
+    if useAllDefaults or fieldsMap.AutoCreateResourceEfficiency ~= nil then t.AutoCreateResourceEfficiency = 0.0 end
 
     return t, scale, intensity, hardness, instTag
 end
@@ -1476,6 +1659,10 @@ ShowNativeToast = function(title, body, badgeColor, soundEvent, pc)
         return false
     end
 
+    if State.toastDbProbed and State.toastDefaultIcon ~= nil and not IsValidUObject(State.toastDefaultIcon) then
+        State.toastDefaultIcon = nil
+        State.toastDbProbed = false
+    end
     ProbeNotificationDatabase(statics)
 
     local titleText, ftModeT = MakeFText(title)
@@ -1699,6 +1886,10 @@ local TOAST_TEXT = {
         zh = { "土壤消耗：已关闭", "免土壤模式（不耗土、不吸杂矿）" },
         en = { "Soil Use: OFF", "Free soil mode (no soil used or collected)" },
     },
+    hot_reloaded = {
+        zh = { "脚本已热重载", "球面整平已重置为关闭（按 %s 开启）" },
+        en = { "Script Hot-Reloaded", "Reset to OFF (press %s to enable)" },
+    },
 }
 
 ShowLocalizedToast = function(msgKey, badgeColor, soundEvent, pc, ...)
@@ -1717,6 +1908,465 @@ ShowLocalizedToast = function(msgKey, badgeColor, soundEvent, pc, ...)
     return ShowNativeToast(title, body, badgeColor, soundEvent, pc)
 end
 
+-- ============================================================
+-- HandleTerrainTool 具名辅助函数（消除热路径闭包分配与死代码）
+-- ============================================================
+local function ReadBlockingHitRaw(toolHit)
+    return toolHit.bBlockingHit
+end
+
+local function ReadToolHitImpactPointRaw(toolHit)
+    return SafeReadVecXYZ(toolHit.ImpactPoint)
+end
+
+local function ReadToolHitLocationRaw(toolHit)
+    return SafeReadVecXYZ(toolHit.Location)
+end
+
+local function ReadToolPrevHitLocRaw(tool)
+    return SafeReadVecXYZ(tool.HitLocation)
+end
+
+local function ReadToolOperationRaw(tool)
+    return tool.Operation
+end
+
+local function ReadOwningControllerRaw(tool)
+    return tool.OwningController
+end
+
+local function ReadOwningCharacterRaw(tool)
+    return tool.OwningCharacter
+end
+
+-- 从 toolHit / tool.HitLocation 提取有效命中点；若 bBlockingHit == false（指向天空/虚空）则严禁回退旧坐标
+local function ExtractHitPosition(tool, toolHit)
+    if toolHit ~= nil then
+        local okB, blocking = pcall(ReadBlockingHitRaw, toolHit)
+        local hasBlocking = (okB and type(blocking) == "boolean")
+        if hasBlocking and blocking == false then
+            return nil, "miss"
+        end
+
+        local okIP, ix, iy, iz = pcall(ReadToolHitImpactPointRaw, toolHit)
+        if okIP and ix ~= nil then
+            if (hasBlocking and blocking == true) or ((ix * ix + iy * iy + iz * iz) > 1.0) then
+                return { X = ix, Y = iy, Z = iz }, "toolHit.ImpactPoint"
+            end
+        end
+
+        local okL, lx, ly, lz = pcall(ReadToolHitLocationRaw, toolHit)
+        if okL and lx ~= nil then
+            if (hasBlocking and blocking == true) or ((lx * lx + ly * ly + lz * lz) > 1.0) then
+                return { X = lx, Y = ly, Z = lz }, "toolHit.Location"
+            end
+        end
+        return nil, "none"
+    end
+
+    local okP, px, py, pz = pcall(ReadToolPrevHitLocRaw, tool)
+    if okP and px ~= nil and (px * px + py * py + pz * pz) > 1.0 then
+        return { X = px, Y = py, Z = pz }, "tool.HitLocation"
+    end
+    return nil, "none"
+end
+
+-- 具名回调：/Script/Astro.DeformTool:HandleTerrainTool
+-- 真实签名：(Controller, toolHit, ClickResult, startedInteraction, endedInteraction, isUsingTool, justActivated, canUse)
+local function OnHandleTerrainTool(Context, ControllerParam, ToolHitParam, ClickResultParam, StartedParam, EndedParam, IsUsingParam, JustActivatedParam, CanUseParam)
+    local now = os.clock()
+
+    -- 零解包快路径：关闭态下未满 0.15s 且无材质残留待清理时，直接跳过全部 RemoteUnrealParam.get()
+    if not State.enabled then
+        if not State.radiusLocked and State.strokeRadius ~= nil then
+            State.strokeRadius = nil
+            State.lastActiveDeformClock = 0
+            State.lastClientSubmitClock = 0
+        end
+        if (not State.brushMaterialStale) and (now - State.lastIdleSampleClock) < 0.15 then
+            return
+        end
+    end
+
+    local tool = UnwrapParam(Context)
+    if not IsValidUObject(tool) then return end
+
+    local controller = UnwrapParam(ControllerParam)
+    if IsValidUObject(controller) then
+        -- 仅对当前客户端本地玩家生效，绝不干扰联机队友
+        if not IsLocalController(controller) then return end
+    else
+        controller = GetLocalPlayerController()
+    end
+
+    -- 平时命中 O(1) 缓存仅 1 次 IsValid，切换存档后掏枪即刻重置旧锁高
+    GetAstroGameState(controller)
+
+    local started = (UnwrapParam(StartedParam) == true)
+    local ended = (UnwrapParam(EndedParam) == true)
+    local isUsing = (UnwrapParam(IsUsingParam) == true)
+    local canUse = (UnwrapParam(CanUseParam) ~= false)
+
+    if ended and not State.radiusLocked then
+        State.strokeRadius = nil
+        State.lastActiveDeformClock = 0
+        State.lastClientSubmitClock = 0
+    end
+
+    local toolHit = UnwrapParam(ToolHitParam)
+
+    -- 首次捕获 toolHit (FHitResult) 时打印可读字段以便核对
+    if toolHit ~= nil and not State.dumpedToolHitOnce then
+        State.dumpedToolHitOnce = true
+        local fields = {}
+        for _, fname in ipairs({ "Location", "ImpactPoint", "Normal", "ImpactNormal", "Distance", "bBlockingHit", "TraceStart", "TraceEnd" }) do
+            local okF, fv = pcall(ReadFieldRaw, toolHit, fname)
+            if okF and fv ~= nil then
+                local vec = SafeReadVec(fv)
+                table.insert(fields, fname .. "=" .. (vec and FormatVec(vec) or tostring(fv)))
+            end
+        end
+        Log("首次捕获 HandleTerrainTool.toolHit 字段: " .. table.concat(fields, ", "),
+            "Captured HandleTerrainTool.toolHit")
+    end
+
+    -- 默认关闭态快速短路：仅在 0.15s 间隔刷新一次瞄准点供 Home 锁高
+    if not State.enabled then
+        State.lastIdleSampleClock = now
+        if State.brushMaterialStale and isUsing and canUse then
+            State.brushMaterialStale = false
+            State.staleBrushMaterialValue = nil
+        end
+        local pos = ExtractHitPosition(tool, toolHit)
+        if pos then
+            State.lastAimLocation = pos
+            State.lastAimClock = now
+        end
+        return
+    end
+
+    -- 读取真实属性 Operation（仅整平类介入，其他操作 100% 原样放行）
+    local okOp, rawOp = pcall(ReadToolOperationRaw, tool)
+    local opNum = okOp and SafeToNumber(rawOp) or nil
+    if opNum == nil or not FLATTEN_OPS[opNum] then
+        if State.brushMaterialStale and isUsing and canUse then
+            State.brushMaterialStale = false
+            State.staleBrushMaterialValue = nil
+        end
+        if (now - State.lastAimClock) >= 0.1 then
+            local pos = ExtractHitPosition(tool, toolHit)
+            if pos then
+                State.lastAimLocation = pos
+                State.lastAimClock = now
+            end
+        end
+        return
+    end
+
+    -- 读取当前有效命中点（过滤 bBlockingHit == false 的天空/虚空射线）
+    local pos, posSource = ExtractHitPosition(tool, toolHit)
+    if not pos then
+        if isUsing and canUse then
+            -- 指向天空/虚空时屏蔽提交，避免沿用旧地面坐标挖歪
+            pcall(CallParamSet, IsUsingParam, false)
+        end
+        return
+    end
+
+    -- 实时刷新瞄准点缓存，供 Home 精确锁高
+    State.lastAimLocation = pos
+    State.lastAimClock = now
+
+    -- 未锁高时：仅在空闲超时后重置 strokeRadius（避免单次拖动内频繁重置）
+    if not State.radiusLocked and isUsing and (now - State.lastDeformClock) > STROKE_IDLE_RESET_SEC then
+        State.strokeRadius = nil
+        State.lastActiveDeformClock = 0
+        State.lastClientSubmitClock = 0
+    end
+    if isUsing or started then
+        State.lastDeformClock = now
+    end
+
+    -- 获取星球球心 C（优先 ASolarBody:GetCenter()，按地址缓存）
+    local center = GetPlanetCenter(pos, controller)
+    if not center then
+        return
+    end
+
+    -- 计算单位天顶法线与等高球面投影点
+    local v = VecSub(pos, center)
+    local d = VecLen(v)
+    if d < 1.0 then return end
+
+    local newNormal = VecScale(v, 1.0 / d)
+    local targetR = d
+    if State.radiusLocked and State.lockedRadius and State.lockedRadius > 1.0 then
+        targetR = State.lockedRadius
+    elseif isUsing or started then
+        if State.strokeRadius == nil then
+            State.strokeRadius = d
+            Log(string.format("HandleTerrainTool 新笔划自动基准半径 R = %.2f (cm) [op=%d src=%s]",
+                d, opNum, posSource),
+                string.format("New stroke R = %.2f", d))
+        end
+        targetR = State.strokeRadius
+    end
+    local newPos = VecAdd(center, VecScale(newNormal, targetR))
+
+    -- 1) 改写 DeformTool 顶层真实属性 HitLocation / HitNormal 与 toolHit，保持准星圆环贴合球面预览
+    local okToolL, modeToolL = SafeWriteVecField(tool, "HitLocation", newPos)
+    local okToolN, modeToolN = SafeWriteVecField(tool, "HitNormal", newNormal)
+    local okHitIP, modeHitIP = false, "skip"
+    local okHitIN, modeHitIN = false, "skip"
+    if toolHit ~= nil then
+        SafeWriteVecField(toolHit, "Location", newPos)
+        okHitIP, modeHitIP = SafeWriteVecField(toolHit, "ImpactPoint", newPos)
+        SafeWriteVecField(toolHit, "Normal", newNormal)
+        okHitIN, modeHitIN = SafeWriteVecField(toolHit, "ImpactNormal", newNormal)
+    end
+
+    -- 2) v0.6.0 核心：屏蔽原版 C++ 歪斜整平提交，房主直调权威入口，客机执行「本地预测 + 30Hz 节流同步 RPC」
+    if isUsing and canUse then
+        -- 100 米物理差值熔断保护：防止误带旧星球/旧位置高度拉爆地形
+        if math.abs(d - targetR) > MAX_ALTITUDE_DELTA_CM then
+            if (now - State.lastFuseWarnClock) > 2.0 then
+                State.lastFuseWarnClock = now
+                Log(string.format(
+                    "安全熔断: 当前半径 d=%.2fm 与目标 R=%.2fm 相差超过 100m，已拦截本次整平（请按 %s 重新锁高）",
+                    d / 100.0, targetR / 100.0, Config.lockRadiusKeyDisplay
+                ), "FUSE: delta > 100m, skipped")
+                if ShowLocalizedToast then
+                    ShowLocalizedToast(
+                        "fuse_blocked",
+                        ASTRO_COLOR.SafetyOrange,
+                        ASTRO_SOUND.Alert,
+                        controller,
+                        d / 100.0,
+                        targetR / 100.0,
+                        Config.lockRadiusKeyDisplay
+                    )
+                end
+            end
+            if IsUsingParam and IsUsingParam.set then
+                pcall(CallParamSet, IsUsingParam, false)
+            end
+            return
+        end
+
+        local fieldsMap, fieldCount = InspectDeformationParamsStruct(false)
+        local gs = GetAstroGameState(controller)
+        local pawn = GetLocalPawn(controller)
+
+        -- 始终先屏蔽原版歪斜整平（即使在客机节流跳过帧中也绝不漏出一帧歪斜土块）
+        local okSuppress, errSuppress = false, nil
+        if IsUsingParam and IsUsingParam.set then
+            okSuppress, errSuppress = pcall(CallParamSet, IsUsingParam, false)
+        else
+            errSuppress = "IsUsingParam.set unavailable"
+        end
+        if started and StartedParam and StartedParam.set then
+            pcall(CallParamSet, StartedParam, false)
+        end
+
+        -- 判定权威端（房主 / 单人）vs 联机客机
+        local isAuthority = true
+        local okAuth, authVal = pcall(function()
+            if IsValidUObject(controller) and controller.HasAuthority then
+                return controller:HasAuthority()
+            elseif IsValidUObject(gs) and gs.HasAuthority then
+                return gs:HasAuthority()
+            end
+            return true
+        end)
+        if okAuth and type(authVal) == "boolean" then
+            isAuthority = authVal
+        end
+
+        local dt = 0.016
+        if isAuthority then
+            -- 房主 / 单人：每帧平滑提交，dt 夹紧在 [0.005, 0.05]
+            if State.lastActiveDeformClock > 0 then
+                local diff = now - State.lastActiveDeformClock
+                if diff >= 0.005 and diff <= 0.05 then
+                    dt = diff
+                elseif diff > 0.05 then
+                    dt = 0.05
+                else
+                    dt = 0.005
+                end
+            end
+            State.lastActiveDeformClock = now
+        else
+            -- 联机客机：30Hz RPC 节流（累积 dt，夹紧在 [0.016, 0.08]）
+            local accDt = (State.lastClientSubmitClock > 0) and (now - State.lastClientSubmitClock) or 1.0
+            local isNewStroke = started or (State.lastClientSubmitClock == 0) or (accDt > STROKE_IDLE_RESET_SEC)
+            if (not isNewStroke) and (accDt < CLIENT_SUBMIT_INTERVAL) then
+                -- 未满 33ms 节流间隔：继续屏蔽原版歪斜提交，等待累积后一次发包
+                return
+            end
+            if isNewStroke then
+                dt = 0.033
+            elseif accDt > 0.08 then
+                dt = 0.08
+            elseif accDt < 0.016 then
+                dt = 0.016
+            else
+                dt = accDt
+            end
+            State.lastClientSubmitClock = now
+            State.lastActiveDeformClock = now
+        end
+
+        local effectiveOp = opNum
+        local useToolInstigator = (State.consumeSoil == true)
+        local noResourceCollection = false
+        local sedAvail = nil
+
+        if useToolInstigator then
+            local isCreative = IsCreativeModeActiveSafe(gs)
+            if isCreative then
+                noResourceCollection = IsCreativeNoResourceCollection(controller)
+            else
+                local hasSoil
+                hasSoil, sedAvail = HasSoilForAdditiveFlatten(tool, State.activeDeformLogCount < 10)
+                if not hasSoil then
+                    if opNum == 2 then
+                        -- 原版生存空罐手感：仅削高攒土、不凭空填洼
+                        effectiveOp = 7
+                    elseif opNum == 8 then
+                        -- 纯填土整平在无土时直接跳过提交（原版提交已屏蔽）
+                        return
+                    end
+                end
+            end
+        end
+
+        local deformParams, scale, intensity, hardness, instTag = BuildDeformParamsTable(
+            fieldsMap, fieldCount, tool, pawn, newPos, newNormal, effectiveOp, dt, useToolInstigator, noResourceCollection
+        )
+
+        local okCall, errCall = false, "no_target"
+        local localOk, rpcOk = false, false
+        local callPath = "UNKNOWN"
+
+        -- 使用重入守卫包裹主动调用，防止自己 Hook 自己重复计算
+        State.inSelfDeformCall = true
+        State.sawServerRpcInThisCall = false
+        local okWrap, errWrap = pcall(function()
+            if isAuthority then
+                callPath = "HOST:DoDeformation"
+                if IsValidUObject(gs) then
+                    okCall, errCall = pcall(function()
+                        gs:DoDeformation(deformParams, false)
+                    end)
+                    localOk = okCall
+                else
+                    errCall = "no_gamestate"
+                end
+            else
+                -- 客机双通道：1) 先执行本地预测刷新客机视角体素 Mesh
+                if IsValidUObject(gs) then
+                    local okL, errL = pcall(function()
+                        gs:DoDeformation(deformParams, false)
+                    end)
+                    localOk = okL
+                    if not okL then
+                        errCall = "local:" .. tostring(errL)
+                    end
+                else
+                    errCall = "no_local_gamestate"
+                end
+
+                -- 2) 若 gs:DoDeformation 内部未顺带触发 ServerDoDeformation，再补发一次 RPC 同步给房主
+                if State.sawServerRpcInThisCall then
+                    rpcOk = true
+                    callPath = "CLIENT:LocalPredict(AutoRPC)"
+                    okCall = localOk
+                else
+                    callPath = "CLIENT:LocalPredict+ServerRPC"
+                    if IsValidUObject(controller) and controller.ServerDoDeformation then
+                        local okR, errR = pcall(function()
+                            controller:ServerDoDeformation(deformParams)
+                        end)
+                        rpcOk = okR
+                        if not okR then
+                            errCall = tostring(errCall) .. "|rpc:" .. tostring(errR)
+                        end
+                    else
+                        errCall = tostring(errCall) .. "|no_controller_rpc"
+                    end
+                    okCall = (localOk and rpcOk)
+                end
+            end
+        end)
+        State.inSelfDeformCall = false
+        -- 调用完成后立即清空复用表中的 UObject 引用，防止跨帧持有悬空对象指针
+        deformParams.Instigator = nil
+        if not okWrap then
+            okCall = false
+            errCall = "wrap:" .. tostring(errWrap)
+        end
+
+        if okCall then
+            if State.activeDeformLogCount < 10 then
+                State.activeDeformLogCount = State.activeDeformLogCount + 1
+                local opName = DEFORM_TYPE_NAMES[effectiveOp] or tostring(effectiveOp)
+                local sedStr = (type(sedAvail) == "number") and string.format("%.3f", sedAvail) or "n/a"
+                Log(string.format(
+                    "主动 %s #%d [%s] ok=%s(L:%s R:%s) suppress=%s(%s) | soil=%s effOp=%d sed=%s inst=%s | d=%.2f->R=%.2f dt=%.3f s=%.1f i=%.2f h=%d mat=%s seq=%s | pos=%s n=%s | tool(%s/%s) hit(%s/%s)",
+                    callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
+                    tostring(okSuppress), tostring(errSuppress),
+                    tostring(useToolInstigator), effectiveOp, sedStr, tostring(instTag),
+                    d, targetR, dt, scale, intensity, hardness, tostring(deformParams.MaterialIndex), tostring(deformParams.SequenceNumber),
+                    FormatVec(newPos), FormatVec(newNormal),
+                    tostring(okToolL), tostring(okToolN),
+                    tostring(okHitIP), tostring(okHitIN)
+                ), string.format(
+                    "%s #%d [%s] ok=%s(L:%s R:%s) soil=%s effOp=%d sed=%s inst=%s dt=%.3f mat=%s",
+                    callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
+                    tostring(useToolInstigator), effectiveOp, sedStr, tostring(instTag), dt, tostring(deformParams.MaterialIndex)
+                ))
+            end
+        elseif (now - State.lastErrorLogClock) >= 2.0 then
+            State.lastErrorLogClock = now
+            local opName = DEFORM_TYPE_NAMES[effectiveOp] or tostring(effectiveOp)
+            Log(string.format(
+                "主动变形失败 %s [%s] err=%s (L:%s R:%s) | soil=%s effOp=%d inst=%s d=%.2f->R=%.2f dt=%.3f seq=%s",
+                callPath, opName, tostring(errCall), tostring(localOk), tostring(rpcOk),
+                tostring(useToolInstigator), effectiveOp, tostring(instTag), d, targetR, dt, tostring(deformParams.SequenceNumber)
+            ), string.format(
+                "FAIL %s [%s] err=%s",
+                callPath, opName, tostring(errCall)
+            ))
+        end
+    end
+end
+
+-- 具名回调：/Script/Astro.DeformTool:ServerEndDeforming（O(1) 归属判断，避免队友松手触发 FindAllOf 全表扫描）
+local function OnServerEndDeforming(Context)
+    if State.radiusLocked or State.strokeRadius == nil then return end
+    local ctxTool = UnwrapParam(Context)
+    if not IsValidUObject(ctxTool) then return end
+    local okOwn, ownCtrl = pcall(ReadOwningControllerRaw, ctxTool)
+    if okOwn and IsValidUObject(ownCtrl) then
+        if IsLocalController(ownCtrl) then
+            State.strokeRadius = nil
+        end
+        return
+    end
+    local okChar, ownChar = pcall(ReadOwningCharacterRaw, ctxTool)
+    if okChar and IsValidUObject(ownChar) then
+        local localPawn = GetLocalPawn(State.cachedPC)
+        if IsValidUObject(localPawn) then
+            local a1 = SafeGetAddress(ownChar)
+            local a2 = SafeGetAddress(localPawn)
+            if a1 ~= nil and a1 == a2 then
+                State.strokeRadius = nil
+            end
+        end
+    end
+end
+
 local function SetupHooks()
     -- 1. 客机预测防双倍发包标记：/Script/Astro.AstroPlayerController:ServerDoDeformation
     TryRegisterHook("ServerDoDeformation", "/Script/Astro.AstroPlayerController:ServerDoDeformation",
@@ -1727,391 +2377,21 @@ local function SetupHooks()
         end
     )
 
-    -- 2. 笔划结束（仅在明确匹配当前客户端本地地形枪时重置 strokeRadius，避免联机队友松手误重置）
+    -- 2. 笔划结束（外层具名 pcall 异常隔离）
     TryRegisterHook("ServerEndDeforming", "/Script/Astro.DeformTool:ServerEndDeforming",
         function(Context)
-            pcall(function()
-                if State.radiusLocked or State.strokeRadius == nil then return end
-                local ctxTool = UnwrapParam(Context)
-                local localTool = GetLocalDeformTool(State.cachedPC)
-                if IsValidUObject(ctxTool) and IsValidUObject(localTool) and SafeGetFullName(ctxTool) == SafeGetFullName(localTool) then
-                    State.strokeRadius = nil
-                end
-            end)
+            local ok, err = pcall(OnServerEndDeforming, Context)
+            if not ok then
+                Log("ServerEndDeforming Hook 异常: " .. tostring(err),
+                    "ERR ServerEndDeforming: " .. tostring(err))
+            end
         end
     )
 
     -- 3. 核心拦截点：/Script/Astro.DeformTool:HandleTerrainTool
-    --    真实签名：(Controller, toolHit, ClickResult, startedInteraction, endedInteraction, isUsingTool, justActivated, canUse)
     TryRegisterHook("HandleTerrainTool", "/Script/Astro.DeformTool:HandleTerrainTool",
         function(Context, ControllerParam, ToolHitParam, ClickResultParam, StartedParam, EndedParam, IsUsingParam, JustActivatedParam, CanUseParam)
-            local ok, err = pcall(function()
-                local tool = UnwrapParam(Context)
-                if not IsValidUObject(tool) then return end
-
-                local controller = UnwrapParam(ControllerParam)
-                if IsValidUObject(controller) then
-                    -- 仅对当前客户端本地玩家生效，绝不干扰联机队友
-                    if not IsLocalController(controller) then return end
-                else
-                    controller = GetLocalPlayerController()
-                end
-
-                -- 平时命中 O(1) 缓存仅 1 次 IsValid，切换存档后掏枪即刻重置旧锁高
-                GetAstroGameState(controller)
-
-                -- Pre-Hook 开头先记录上一帧留在 tool 上的 HitLocation / HitNormal
-                local prevHitLoc = nil
-                local prevHitNorm = nil
-                pcall(function() prevHitLoc = SafeReadVec(tool.HitLocation) end)
-                pcall(function() prevHitNorm = SafeReadVec(tool.HitNormal) end)
-
-                local toolHit = UnwrapParam(ToolHitParam)
-
-                -- 首次捕获 toolHit (FHitResult) 时打印可读字段以便核对
-                if toolHit ~= nil and not State.dumpedToolHitOnce then
-                    State.dumpedToolHitOnce = true
-                    local fields = {}
-                    for _, fname in ipairs({ "Location", "ImpactPoint", "Normal", "ImpactNormal", "Distance", "bBlockingHit", "TraceStart", "TraceEnd" }) do
-                        local okF, fv = pcall(function() return toolHit[fname] end)
-                        if okF and fv ~= nil then
-                            local vec = SafeReadVec(fv)
-                            table.insert(fields, fname .. "=" .. (vec and FormatVec(vec) or tostring(fv)))
-                        end
-                    end
-                    Log("首次捕获 HandleTerrainTool.toolHit 字段: " .. table.concat(fields, ", "),
-                        "Captured HandleTerrainTool.toolHit")
-                end
-
-                -- 读取当前目标位置（优先 toolHit.ImpactPoint，回退 toolHit.Location、tool.HitLocation）
-                local pos = nil
-                local posSource = "none"
-                if toolHit ~= nil then
-                    pcall(function()
-                        local ip = SafeReadVec(toolHit.ImpactPoint)
-                        if ip and VecLen(ip) > 1.0 then
-                            pos = ip
-                            posSource = "toolHit.ImpactPoint"
-                        end
-                    end)
-                    if not pos then
-                        pcall(function()
-                            local lo = SafeReadVec(toolHit.Location)
-                            if lo and VecLen(lo) > 1.0 then
-                                pos = lo
-                                posSource = "toolHit.Location"
-                            end
-                        end)
-                    end
-                end
-                if not pos and prevHitLoc and VecLen(prevHitLoc) > 1.0 then
-                    pos = prevHitLoc
-                    posSource = "tool.HitLocation"
-                end
-
-                -- 实时刷新瞄准点缓存，供 Home 精确锁高
-                if pos and VecLen(pos) > 1.0 then
-                    State.lastAimLocation = pos
-                    State.lastAimClock = os.clock()
-                end
-
-                local started = (UnwrapParam(StartedParam) == true)
-                local ended = (UnwrapParam(EndedParam) == true)
-                local isUsing = (UnwrapParam(IsUsingParam) == true)
-                local canUse = (UnwrapParam(CanUseParam) ~= false)
-
-                if ended and not State.radiusLocked then
-                    State.strokeRadius = nil
-                    State.lastActiveDeformClock = 0
-                    State.lastClientSubmitClock = 0
-                end
-
-                if not State.enabled or not pos or VecLen(pos) <= 1.0 then
-                    if not State.enabled and State.brushMaterialStale and isUsing and canUse then
-                        State.brushMaterialStale = false
-                    end
-                    return
-                end
-
-                -- 读取真实属性 Operation（仅整平类介入，其他操作 100% 原样放行）
-                local opNum = nil
-                pcall(function() opNum = SafeToNumber(tool.Operation) end)
-                if opNum == nil or not FLATTEN_OPS[opNum] then
-                    if State.brushMaterialStale and isUsing and canUse then
-                        State.brushMaterialStale = false
-                    end
-                    return
-                end
-
-                local now = os.clock()
-
-                -- 未锁高时：仅在空闲超时后重置 strokeRadius（避免单次拖动内频繁重置）
-                if not State.radiusLocked and isUsing and (now - State.lastDeformClock) > STROKE_IDLE_RESET_SEC then
-                    State.strokeRadius = nil
-                    State.lastActiveDeformClock = 0
-                    State.lastClientSubmitClock = 0
-                end
-                if isUsing or started then
-                    State.lastDeformClock = now
-                end
-
-                -- 获取星球球心 C（优先 ASolarBody:GetCenter()）
-                local center = GetPlanetCenter(pos, controller)
-                if not center then
-                    return
-                end
-
-                -- 计算单位天顶法线与等高球面投影点
-                local v = VecSub(pos, center)
-                local d = VecLen(v)
-                if d < 1.0 then return end
-
-                local newNormal = VecScale(v, 1.0 / d)
-                local targetR = d
-                if State.radiusLocked and State.lockedRadius and State.lockedRadius > 1.0 then
-                    targetR = State.lockedRadius
-                elseif isUsing or started then
-                    if State.strokeRadius == nil then
-                        State.strokeRadius = d
-                        Log(string.format("HandleTerrainTool 新笔划自动基准半径 R = %.2f (cm) [op=%d src=%s]",
-                            d, opNum, posSource),
-                            string.format("New stroke R = %.2f", d))
-                    end
-                    targetR = State.strokeRadius
-                end
-                local newPos = VecAdd(center, VecScale(newNormal, targetR))
-
-                -- 1) 改写 DeformTool 顶层真实属性 HitLocation / HitNormal 与 toolHit，保持准星圆环贴合球面预览
-                local okToolL, modeToolL = SafeWriteVecField(tool, "HitLocation", newPos)
-                local okToolN, modeToolN = SafeWriteVecField(tool, "HitNormal", newNormal)
-                local okHitIP, modeHitIP = false, "skip"
-                local okHitIN, modeHitIN = false, "skip"
-                if toolHit ~= nil then
-                    SafeWriteVecField(toolHit, "Location", newPos)
-                    okHitIP, modeHitIP = SafeWriteVecField(toolHit, "ImpactPoint", newPos)
-                    SafeWriteVecField(toolHit, "Normal", newNormal)
-                    okHitIN, modeHitIN = SafeWriteVecField(toolHit, "ImpactNormal", newNormal)
-                end
-
-                -- 2) v0.6.0 核心：屏蔽原版 C++ 歪斜整平提交，房主直调权威入口，客机执行「本地预测 + 30Hz 节流同步 RPC」
-                if isUsing and canUse then
-                    -- 100 米物理差值熔断保护：防止误带旧星球/旧位置高度拉爆地形
-                    if math.abs(d - targetR) > MAX_ALTITUDE_DELTA_CM then
-                        if (now - State.lastFuseWarnClock) > 2.0 then
-                            State.lastFuseWarnClock = now
-                            Log(string.format(
-                                "安全熔断: 当前半径 d=%.2fm 与目标 R=%.2fm 相差超过 100m，已拦截本次整平（请按 %s 重新锁高）",
-                                d / 100.0, targetR / 100.0, Config.lockRadiusKeyDisplay
-                            ), "FUSE: delta > 100m, skipped")
-                            if ShowLocalizedToast then
-                                ShowLocalizedToast(
-                                    "fuse_blocked",
-                                    ASTRO_COLOR.SafetyOrange,
-                                    ASTRO_SOUND.Alert,
-                                    controller,
-                                    d / 100.0,
-                                    targetR / 100.0,
-                                    Config.lockRadiusKeyDisplay
-                                )
-                            end
-                        end
-                        pcall(function()
-                            if IsUsingParam and IsUsingParam.set then IsUsingParam:set(false) end
-                        end)
-                        return
-                    end
-
-                    local fieldsMap, fieldCount = InspectDeformationParamsStruct(false)
-                    local gs = GetAstroGameState(controller)
-                    local pawn = GetLocalPawn(controller)
-
-                    -- 始终先屏蔽原版歪斜整平（即使在客机节流跳过帧中也绝不漏出一帧歪斜土块）
-                    local okSuppress, errSuppress = pcall(function()
-                        if IsUsingParam and IsUsingParam.set then
-                            IsUsingParam:set(false)
-                        else
-                            error("IsUsingParam.set unavailable")
-                        end
-                    end)
-                    if started then
-                        pcall(function()
-                            if StartedParam and StartedParam.set then
-                                StartedParam:set(false)
-                            end
-                        end)
-                    end
-
-                    -- 判定权威端（房主 / 单人）vs 联机客机
-                    local isAuthority = true
-                    local okAuth, authVal = pcall(function()
-                        if IsValidUObject(controller) and controller.HasAuthority then
-                            return controller:HasAuthority()
-                        elseif IsValidUObject(gs) and gs.HasAuthority then
-                            return gs:HasAuthority()
-                        end
-                        return true
-                    end)
-                    if okAuth and type(authVal) == "boolean" then
-                        isAuthority = authVal
-                    end
-
-                    local dt = 0.016
-                    if isAuthority then
-                        -- 房主 / 单人：每帧平滑提交，dt 夹紧在 [0.005, 0.05]
-                        if State.lastActiveDeformClock > 0 then
-                            local diff = now - State.lastActiveDeformClock
-                            if diff >= 0.005 and diff <= 0.05 then
-                                dt = diff
-                            elseif diff > 0.05 then
-                                dt = 0.05
-                            else
-                                dt = 0.005
-                            end
-                        end
-                        State.lastActiveDeformClock = now
-                    else
-                        -- 联机客机：30Hz RPC 节流（累积 dt，夹紧在 [0.016, 0.08]）
-                        local accDt = (State.lastClientSubmitClock > 0) and (now - State.lastClientSubmitClock) or 1.0
-                        local isNewStroke = started or (State.lastClientSubmitClock == 0) or (accDt > STROKE_IDLE_RESET_SEC)
-                        if (not isNewStroke) and (accDt < CLIENT_SUBMIT_INTERVAL) then
-                            -- 未满 33ms 节流间隔：继续屏蔽原版歪斜提交，等待累积后一次发包
-                            return
-                        end
-                        if isNewStroke then
-                            dt = 0.033
-                        elseif accDt > 0.08 then
-                            dt = 0.08
-                        elseif accDt < 0.016 then
-                            dt = 0.016
-                        else
-                            dt = accDt
-                        end
-                        State.lastClientSubmitClock = now
-                        State.lastActiveDeformClock = now
-                    end
-
-                    local effectiveOp = opNum
-                    local useToolInstigator = (State.consumeSoil == true)
-                    local noResourceCollection = false
-                    local sedAvail = nil
-
-                    if useToolInstigator then
-                        local isCreative = IsCreativeModeActiveSafe(gs)
-                        if isCreative then
-                            noResourceCollection = IsCreativeNoResourceCollection(controller)
-                        else
-                            local hasSoil
-                            hasSoil, sedAvail = HasSoilForAdditiveFlatten(tool)
-                            if not hasSoil then
-                                if opNum == 2 then
-                                    -- 原版生存空罐手感：仅削高攒土、不凭空填洼
-                                    effectiveOp = 7
-                                elseif opNum == 8 then
-                                    -- 纯填土整平在无土时直接跳过提交（原版提交已屏蔽）
-                                    return
-                                end
-                            end
-                        end
-                    end
-
-                    local deformParams, scale, intensity, hardness, instTag = BuildDeformParamsTable(
-                        fieldsMap, fieldCount, tool, pawn, newPos, newNormal, effectiveOp, dt, useToolInstigator, noResourceCollection
-                    )
-
-                    local okCall, errCall = false, "no_target"
-                    local localOk, rpcOk = false, false
-                    local callPath = "UNKNOWN"
-
-                    -- 使用重入守卫包裹主动调用，防止自己 Hook 自己重复计算
-                    State.inSelfDeformCall = true
-                    State.sawServerRpcInThisCall = false
-                    local okWrap, errWrap = pcall(function()
-                        if isAuthority then
-                            callPath = "HOST:DoDeformation"
-                            if IsValidUObject(gs) then
-                                okCall, errCall = pcall(function()
-                                    gs:DoDeformation(deformParams, false)
-                                end)
-                                localOk = okCall
-                            else
-                                errCall = "no_gamestate"
-                            end
-                        else
-                            -- 客机双通道：1) 先执行本地预测刷新客机视角体素 Mesh
-                            if IsValidUObject(gs) then
-                                local okL, errL = pcall(function()
-                                    gs:DoDeformation(deformParams, false)
-                                end)
-                                localOk = okL
-                                if not okL then
-                                    errCall = "local:" .. tostring(errL)
-                                end
-                            else
-                                errCall = "no_local_gamestate"
-                            end
-
-                            -- 2) 若 gs:DoDeformation 内部未顺带触发 ServerDoDeformation，再补发一次 RPC 同步给房主
-                            if State.sawServerRpcInThisCall then
-                                rpcOk = true
-                                callPath = "CLIENT:LocalPredict(AutoRPC)"
-                                okCall = localOk
-                            else
-                                callPath = "CLIENT:LocalPredict+ServerRPC"
-                                if IsValidUObject(controller) and controller.ServerDoDeformation then
-                                    local okR, errR = pcall(function()
-                                        controller:ServerDoDeformation(deformParams)
-                                    end)
-                                    rpcOk = okR
-                                    if not okR then
-                                        errCall = tostring(errCall) .. "|rpc:" .. tostring(errR)
-                                    end
-                                else
-                                    errCall = tostring(errCall) .. "|no_controller_rpc"
-                                end
-                                okCall = (localOk and rpcOk)
-                            end
-                        end
-                    end)
-                    State.inSelfDeformCall = false
-                    if not okWrap then
-                        okCall = false
-                        errCall = "wrap:" .. tostring(errWrap)
-                    end
-
-                    if okCall then
-                        if State.activeDeformLogCount < 10 then
-                            State.activeDeformLogCount = State.activeDeformLogCount + 1
-                            local opName = DEFORM_TYPE_NAMES[effectiveOp] or tostring(effectiveOp)
-                            local sedStr = (type(sedAvail) == "number") and string.format("%.3f", sedAvail) or "n/a"
-                            Log(string.format(
-                                "主动 %s #%d [%s] ok=%s(L:%s R:%s) suppress=%s(%s) | soil=%s effOp=%d sed=%s inst=%s | d=%.2f->R=%.2f dt=%.3f s=%.1f i=%.2f h=%d mat=%s seq=%s | pos=%s n=%s | tool(%s/%s) hit(%s/%s)",
-                                callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
-                                tostring(okSuppress), tostring(errSuppress),
-                                tostring(useToolInstigator), effectiveOp, sedStr, tostring(instTag),
-                                d, targetR, dt, scale, intensity, hardness, tostring(deformParams.MaterialIndex), tostring(deformParams.SequenceNumber),
-                                FormatVec(newPos), FormatVec(newNormal),
-                                tostring(okToolL), tostring(okToolN),
-                                tostring(okHitIP), tostring(okHitIN)
-                            ), string.format(
-                                "%s #%d [%s] ok=%s(L:%s R:%s) soil=%s effOp=%d sed=%s inst=%s dt=%.3f mat=%s",
-                                callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
-                                tostring(useToolInstigator), effectiveOp, sedStr, tostring(instTag), dt, tostring(deformParams.MaterialIndex)
-                            ))
-                        end
-                    elseif (now - State.lastErrorLogClock) >= 2.0 then
-                        State.lastErrorLogClock = now
-                        local opName = DEFORM_TYPE_NAMES[effectiveOp] or tostring(effectiveOp)
-                        Log(string.format(
-                            "主动变形失败 %s [%s] err=%s (L:%s R:%s) | soil=%s effOp=%d inst=%s d=%.2f->R=%.2f dt=%.3f seq=%s",
-                            callPath, opName, tostring(errCall), tostring(localOk), tostring(rpcOk),
-                            tostring(useToolInstigator), effectiveOp, tostring(instTag), d, targetR, dt, tostring(deformParams.SequenceNumber)
-                        ), string.format(
-                            "FAIL %s [%s] err=%s",
-                            callPath, opName, tostring(errCall)
-                        ))
-                    end
-                end
-            end)
+            local ok, err = pcall(OnHandleTerrainTool, Context, ControllerParam, ToolHitParam, ClickResultParam, StartedParam, EndedParam, IsUsingParam, JustActivatedParam, CanUseParam)
             if not ok then
                 Log("HandleTerrainTool Hook 异常: " .. tostring(err),
                     "ERR HandleTerrainTool: " .. tostring(err))
@@ -2121,7 +2401,7 @@ local function SetupHooks()
 end
 
 -- ============================================================
--- 热键防抖与处理函数
+-- 热键防抖与处理函数（防抖与状态读写全部严格收拢在 GameThread 具名函数内）
 -- ============================================================
 local KEY_DEBOUNCE_SEC = 0.25
 
@@ -2135,114 +2415,125 @@ local function CheckKeyDebounce(keyName)
     return true
 end
 
-local function ToggleEnabled()
+local function ToggleEnabledOnGameThread()
     if not CheckKeyDebounce("toggle") then return end
-    ExecuteInGameThread(function()
-        SetupHooks() -- 确保延迟加载场景下所有 Hook 已就绪
-        local pc = GetLocalPlayerController()
-        GetAstroGameState(pc)
-        State.enabled = not State.enabled
-        if not State.radiusLocked then
-            State.strokeRadius = nil
-        end
-        if State.enabled then
-            State.activeDeformLogCount = 0
-            State.lastActiveDeformClock = 0
-            State.lastClientSubmitClock = 0
-            InspectDeformationParamsStruct(false)
-            Log(string.format("连续球面整平已【开启】(%s)", Config.toggleKeyDisplay),
-                string.format("Spherical Flatten: ON (%s)", Config.toggleKeyDisplay))
-            if State.radiusLocked and State.lockedRadius then
-                ShowLocalizedToast("toggle_on_locked", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc, State.lockedRadius / 100.0)
-            else
-                ShowLocalizedToast("toggle_on_auto", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc, Config.lockRadiusKeyDisplay)
-            end
+    SetupHooks() -- 确保延迟加载场景下所有 Hook 已就绪
+    local pc = GetLocalPlayerController()
+    GetAstroGameState(pc)
+    SyncCurrentPlanetState(pc)
+    State.enabled = not State.enabled
+    if not State.radiusLocked then
+        State.strokeRadius = nil
+    end
+    if State.enabled then
+        State.activeDeformLogCount = 0
+        State.lastActiveDeformClock = 0
+        State.lastClientSubmitClock = 0
+        InspectDeformationParamsStruct(false)
+        Log(string.format("连续球面整平已【开启】(%s)", Config.toggleKeyDisplay),
+            string.format("Spherical Flatten: ON (%s)", Config.toggleKeyDisplay))
+        if State.radiusLocked and State.lockedRadius then
+            ShowLocalizedToast("toggle_on_locked", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc, State.lockedRadius / 100.0)
         else
-            Log(string.format("连续球面整平已【关闭】(%s)，已恢复原版行为", Config.toggleKeyDisplay),
-                string.format("Spherical Flatten: OFF (%s)", Config.toggleKeyDisplay))
-            ShowLocalizedToast("toggle_off", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Disable, pc)
+            ShowLocalizedToast("toggle_on_auto", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc, Config.lockRadiusKeyDisplay)
         end
-    end)
+    else
+        Log(string.format("连续球面整平已【关闭】(%s)，已恢复原版行为", Config.toggleKeyDisplay),
+            string.format("Spherical Flatten: OFF (%s)", Config.toggleKeyDisplay))
+        ShowLocalizedToast("toggle_off", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Disable, pc)
+    end
+end
+
+local function ToggleEnabled()
+    ExecuteInGameThread(ToggleEnabledOnGameThread)
+end
+
+local function ToggleRadiusLockOnGameThread()
+    if not CheckKeyDebounce("lock") then return end
+    SetupHooks()
+    local pc = GetLocalPlayerController()
+    GetAstroGameState(pc)
+    SyncCurrentPlanetState(pc)
+    if State.radiusLocked then
+        State.radiusLocked = false
+        State.lockedRadius = nil
+        State.strokeRadius = nil
+        Log(string.format("基准海拔锁定已【解除】(%s)，下次整平将自动取落笔点海拔", Config.lockRadiusKeyDisplay),
+            string.format("Altitude Lock: UNLOCKED (%s)", Config.lockRadiusKeyDisplay))
+        ShowLocalizedToast("lock_cleared", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Unlock, pc)
+        return
+    end
+
+    local pos, src = SampleAimLocation(pc)
+    if not pos then
+        Log("锁高失败: 未能获取到地形工具瞄准点或玩家位置，请进入存档后重试",
+            "Altitude Lock FAILED: no aim/pawn position")
+        ShowLocalizedToast("lock_fail_no_aim", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
+        return
+    end
+
+    local center, planetName = GetPlanetCenter(pos, pc)
+    if not center then
+        Log("锁高失败: 未能获取到当前所在星球 SolarBody 球心",
+            "Altitude Lock FAILED: no SolarBody center")
+        ShowLocalizedToast("lock_fail_no_planet", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
+        return
+    end
+
+    local r = VecDist(pos, center)
+    if r < 1.0 then
+        Log("锁高失败: 计算海拔半径异常 r=" .. tostring(r),
+            "Altitude Lock FAILED: invalid radius")
+        ShowLocalizedToast("lock_fail_invalid_r", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
+        return
+    end
+
+    State.radiusLocked = true
+    State.lockedRadius = r
+    State.strokeRadius = r
+    Log(string.format(
+        "基准海拔已【锁定】(%s) R = %.2f (cm) | 来源=%s | 采样点=%s | 星球=%s | 球心=%s",
+        Config.lockRadiusKeyDisplay, r, tostring(src), FormatVec(pos), tostring(planetName), FormatVec(center)
+    ), string.format("Altitude Lock: LOCKED R = %.2f (%s)", r, tostring(src)))
+    ShowLocalizedToast("lock_on", ASTRO_COLOR.OxygenBlue, ASTRO_SOUND.Lock, pc, r / 100.0)
 end
 
 local function ToggleRadiusLock()
-    if not CheckKeyDebounce("lock") then return end
-    ExecuteInGameThread(function()
-        SetupHooks()
-        local pc = GetLocalPlayerController()
-        GetAstroGameState(pc)
-        if State.radiusLocked then
-            State.radiusLocked = false
-            State.lockedRadius = nil
-            State.strokeRadius = nil
-            Log(string.format("基准海拔锁定已【解除】(%s)，下次整平将自动取落笔点海拔", Config.lockRadiusKeyDisplay),
-                string.format("Altitude Lock: UNLOCKED (%s)", Config.lockRadiusKeyDisplay))
-            ShowLocalizedToast("lock_cleared", ASTRO_COLOR.SilverGray, ASTRO_SOUND.Unlock, pc)
-            return
-        end
+    ExecuteInGameThread(ToggleRadiusLockOnGameThread)
+end
 
-        local pos, src = SampleAimLocation(pc)
-        if not pos then
-            Log("锁高失败: 未能获取到地形工具瞄准点或玩家位置，请进入存档后重试",
-                "Altitude Lock FAILED: no aim/pawn position")
-            ShowLocalizedToast("lock_fail_no_aim", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
-            return
-        end
-
-        local center, planetName = GetPlanetCenter(pos, pc)
-        if not center then
-            Log("锁高失败: 未能获取到当前所在星球 SolarBody 球心",
-                "Altitude Lock FAILED: no SolarBody center")
-            ShowLocalizedToast("lock_fail_no_planet", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
-            return
-        end
-
-        local r = VecDist(pos, center)
-        if r < 1.0 then
-            Log("锁高失败: 计算海拔半径异常 r=" .. tostring(r),
-                "Altitude Lock FAILED: invalid radius")
-            ShowLocalizedToast("lock_fail_invalid_r", ASTRO_COLOR.AlertRed, ASTRO_SOUND.Alert, pc)
-            return
-        end
-
-        State.radiusLocked = true
-        State.lockedRadius = r
-        State.strokeRadius = r
-        Log(string.format(
-            "基准海拔已【锁定】(%s) R = %.2f (cm) | 来源=%s | 采样点=%s | 星球=%s | 球心=%s",
-            Config.lockRadiusKeyDisplay, r, tostring(src), FormatVec(pos), tostring(planetName), FormatVec(center)
-        ), string.format("Altitude Lock: LOCKED R = %.2f (%s)", r, tostring(src)))
-        ShowLocalizedToast("lock_on", ASTRO_COLOR.OxygenBlue, ASTRO_SOUND.Lock, pc, r / 100.0)
-    end)
+local function ToggleSoilConsumptionOnGameThread()
+    if not CheckKeyDebounce("soil") then return end
+    SetupHooks()
+    local pc = GetLocalPlayerController()
+    GetAstroGameState(pc)
+    SyncCurrentPlanetState(pc)
+    State.consumeSoil = not State.consumeSoil
+    State.activeDeformLogCount = 0
+    if State.consumeSoil then
+        Log(string.format("土壤消耗模式已【开启】(%s)：按原版耗土、攒土与采矿", Config.soilToggleKeyDisplay),
+            string.format("Soil consumption: ON (%s)", Config.soilToggleKeyDisplay))
+        ShowLocalizedToast("soil_on", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc)
+    else
+        Log(string.format("土壤消耗模式已【关闭】(%s)：免土壤模式（不耗土、不吸杂矿）", Config.soilToggleKeyDisplay),
+            string.format("Soil consumption: OFF (%s)", Config.soilToggleKeyDisplay))
+        ShowLocalizedToast("soil_off", ASTRO_COLOR.GoldenYellow, ASTRO_SOUND.Disable, pc)
+    end
 end
 
 local function ToggleSoilConsumption()
-    if not CheckKeyDebounce("soil") then return end
-    ExecuteInGameThread(function()
-        SetupHooks()
-        local pc = GetLocalPlayerController()
-        GetAstroGameState(pc)
-        State.consumeSoil = not State.consumeSoil
-        State.activeDeformLogCount = 0
-        if State.consumeSoil then
-            Log(string.format("土壤消耗模式已【开启】(%s)：按原版耗土、攒土与采矿", Config.soilToggleKeyDisplay),
-                string.format("Soil consumption: ON (%s)", Config.soilToggleKeyDisplay))
-            ShowLocalizedToast("soil_on", ASTRO_COLOR.GoGreen, ASTRO_SOUND.Enable, pc)
-        else
-            Log(string.format("土壤消耗模式已【关闭】(%s)：免土壤模式（不耗土、不吸杂矿）", Config.soilToggleKeyDisplay),
-                string.format("Soil consumption: OFF (%s)", Config.soilToggleKeyDisplay))
-            ShowLocalizedToast("soil_off", ASTRO_COLOR.GoldenYellow, ASTRO_SOUND.Disable, pc)
-        end
-    end)
+    ExecuteInGameThread(ToggleSoilConsumptionOnGameThread)
+end
+
+local function TriggerReflectionDumpOnGameThread()
+    if not CheckKeyDebounce("dump") then return end
+    SetupHooks()
+    RunReflectionDump()
+    ShowLocalizedToast("dump_saved", ASTRO_COLOR.AstroBlue, ASTRO_SOUND.Lock)
 end
 
 local function TriggerReflectionDump()
-    if not CheckKeyDebounce("dump") then return end
-    ExecuteInGameThread(function()
-        SetupHooks()
-        RunReflectionDump()
-        ShowLocalizedToast("dump_saved", ASTRO_COLOR.AstroBlue, ASTRO_SOUND.Lock)
-    end)
+    ExecuteInGameThread(TriggerReflectionDumpOnGameThread)
 end
 
 -- ============================================================
@@ -2278,5 +2569,20 @@ if Config.soilToggleKeyCode ~= nil then
     pcall(RegisterKeyBind, Config.soilToggleKeyCode, ToggleSoilConsumption)
 end
 
--- 兼容存档中途按 Ctrl+R 热重载：初始化时静默建立一次当前 GameState 基准（不再挂全局 NotifyOnNewObject）
-pcall(function() GetAstroGameState(GetLocalPlayerController()) end)
+-- 兼容存档中途按 Ctrl+R 热重载：将所有 UObject 探测严格放入 GameThread 具名函数，防止顶层并发竞争
+local function InitBaselineInner()
+    local pc = GetLocalPlayerController()
+    GetAstroGameState(pc)
+    SyncCurrentPlanetState(pc)
+    if IsValidUObject(pc) and State.lastPlanetCenter ~= nil and IsValidUObject(GetLocalDeformTool(pc)) then
+        Log("检测到存档局内热重载完成，球面整平已重置为默认关闭",
+            "In-game hot reload complete -> Spherical Flatten reset to OFF")
+        ShowLocalizedToast("hot_reloaded", ASTRO_COLOR.AstroBlue, ASTRO_SOUND.Unlock, pc, Config.toggleKeyDisplay)
+    end
+end
+
+local function InitBaselineOnGameThread()
+    pcall(InitBaselineInner)
+end
+
+pcall(ExecuteInGameThread, InitBaselineOnGameThread)

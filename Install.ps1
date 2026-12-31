@@ -16,19 +16,41 @@ $ErrorActionPreference = 'Stop'
 function Resolve-Win64Path {
     param([string]$InputPath)
     if ([string]::IsNullOrWhiteSpace($InputPath)) { return '' }
-    $p = $InputPath.Trim().Trim('"').Trim("'")
+    $p = $InputPath.Trim()
+    # 兼容部分 PowerShell 终端拖入带空格路径时自动生成的 "& '...'" 前缀
+    if ($p -match '^&\s+(.+)$') {
+        $p = $Matches[1].Trim()
+    }
+    # 仅成对剥离外层引号，避免误裁目录名末尾自带的合法单引号
+    if ($p.Length -ge 2) {
+        if ($p.StartsWith('"') -and $p.EndsWith('"')) {
+            $p = $p.Substring(1, $p.Length - 2)
+        } elseif ($p.StartsWith("'") -and $p.EndsWith("'")) {
+            $p = $p.Substring(1, $p.Length - 2) -replace "''", "'"
+        }
+    }
+    $p = $p.Trim()
     if ([string]::IsNullOrWhiteSpace($p)) { return '' }
     $p = $p.TrimEnd('\', '/')
-    $candidates = @(
-        $p,
-        (Join-Path $p 'Astro\Binaries\Win64'),
-        (Join-Path $p 'Binaries\Win64'),
-        (Join-Path $p 'Win64')
-    )
+    # 盘符根目录（如 G:\）被 TrimEnd 后需补回反斜杠，避免退化为相对路径 G:
+    if ($p -match '^[A-Za-z]:$') {
+        $p = "$p\"
+    }
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $candidates.Add($p)
+    foreach ($sub in @('Astro\Binaries\Win64', 'Binaries\Win64', 'Win64')) {
+        try {
+            $candidates.Add((Join-Path -Path $p -ChildPath $sub))
+        } catch {}
+    }
     foreach ($c in $candidates) {
-        if (Test-Path -LiteralPath (Join-Path $c 'Astro-Win64-Shipping.exe')) {
-            return (Resolve-Path -LiteralPath $c).Path
-        }
+        try {
+            $exePath = Join-Path -Path $c -ChildPath 'Astro-Win64-Shipping.exe'
+            if (Test-Path -LiteralPath $exePath) {
+                return (Resolve-Path -LiteralPath $c).Path
+            }
+        } catch {}
     }
     return ''
 }
@@ -82,9 +104,35 @@ function Find-AstroneerWin64Dir {
     }
 
     foreach ($lib in $libraries) {
-        $candidate = Join-Path $lib 'steamapps\common\ASTRONEER\Astro\Binaries\Win64'
-        if (Test-Path -LiteralPath (Join-Path $candidate 'Astro-Win64-Shipping.exe')) {
-            return (Resolve-Path -LiteralPath $candidate).Path
+        $installDirs = New-Object System.Collections.Generic.List[string]
+        $manifestPath = Join-Path $lib 'steamapps\appmanifest_361420.acf'
+        if (Test-Path -LiteralPath $manifestPath) {
+            try {
+                $acfText = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)
+                $m = [regex]::Match($acfText, '"installdir"\s+"([^"]+)"')
+                if ($m.Success -and -not [string]::IsNullOrWhiteSpace($m.Groups[1].Value)) {
+                    $installDirs.Add($m.Groups[1].Value.Trim())
+                }
+            } catch {}
+        }
+        $existsDefault = $false
+        foreach ($d in $installDirs) {
+            if ($d.Equals('ASTRONEER', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $existsDefault = $true
+                break
+            }
+        }
+        if (-not $existsDefault) {
+            $installDirs.Add('ASTRONEER')
+        }
+
+        foreach ($dirName in $installDirs) {
+            try {
+                $candidate = Join-Path $lib "steamapps\common\$dirName\Astro\Binaries\Win64"
+                if (Test-Path -LiteralPath (Join-Path $candidate 'Astro-Win64-Shipping.exe')) {
+                    return (Resolve-Path -LiteralPath $candidate).Path
+                }
+            } catch {}
         }
     }
     return ''
@@ -103,10 +151,42 @@ function Expand-Ue4ssZipSafe {
     $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     $skippedIni = $false
     try {
+        # 预扫描压缩包内 dwmapi.dll 所在层级，兼容官方包与玩家重打包多套一层目录的情况
+        $stripPrefix = ''
+        $foundDwmapi = $false
         foreach ($entry in $archive.Entries) {
+            if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+            $norm = ($entry.FullName -replace '\\', '/').TrimStart('/')
+            if ($norm.Equals('dwmapi.dll', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $stripPrefix = ''
+                $foundDwmapi = $true
+                break
+            }
+            if ($norm.ToLowerInvariant().EndsWith('/dwmapi.dll')) {
+                $stripPrefix = $norm.Substring(0, $norm.Length - 'dwmapi.dll'.Length)
+                $foundDwmapi = $true
+                break
+            }
+        }
+        if (-not $foundDwmapi) {
+            throw '压缩包内未找到 dwmapi.dll，请确认下载的是正确的 RE-UE4SS 发行包（勿选 zDEV- 开发版或源码包）。'
+        }
+
+        foreach ($entry in $archive.Entries) {
+            $normRaw = ($entry.FullName -replace '\\', '/').TrimStart('/')
+            $relPath = $normRaw
+            if (-not [string]::IsNullOrEmpty($stripPrefix)) {
+                if (-not $normRaw.StartsWith($stripPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    continue
+                }
+                $relPath = $normRaw.Substring($stripPrefix.Length)
+            }
+            if ([string]::IsNullOrWhiteSpace($relPath)) { continue }
+
+            $relWinPath = $relPath -replace '/', '\'
             if ([string]::IsNullOrEmpty($entry.Name)) {
                 # 目录项
-                $dirTarget = [System.IO.Path]::GetFullPath((Join-Path $DestDir $entry.FullName))
+                $dirTarget = [System.IO.Path]::GetFullPath((Join-Path $DestDir $relWinPath))
                 if (-not $dirTarget.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {
                     throw "检测到不安全的压缩包路径：$($entry.FullName)"
                 }
@@ -115,7 +195,7 @@ function Expand-Ue4ssZipSafe {
                 }
                 continue
             }
-            $fileTarget = [System.IO.Path]::GetFullPath((Join-Path $DestDir $entry.FullName))
+            $fileTarget = [System.IO.Path]::GetFullPath((Join-Path $DestDir $relWinPath))
             if (-not $fileTarget.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {
                 throw "检测到不安全的压缩包路径：$($entry.FullName)"
             }
@@ -123,10 +203,15 @@ function Expand-Ue4ssZipSafe {
             if (-not (Test-Path -LiteralPath $parentDir)) {
                 New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
             }
-            $normEntry = ($entry.FullName -replace '\\', '/').ToLowerInvariant()
-            if ($normEntry.EndsWith('/ue4ss-settings.ini') -and (Test-Path -LiteralPath $fileTarget)) {
-                $skippedIni = $true
-                continue
+            $normRel = $relPath.ToLowerInvariant()
+            if (Test-Path -LiteralPath $fileTarget) {
+                if ($normRel -eq 'ue4ss/ue4ss-settings.ini' -or $normRel -eq 'ue4ss-settings.ini') {
+                    $skippedIni = $true
+                    continue
+                }
+                if ($normRel -eq 'ue4ss/mods/mods.txt' -or $normRel -eq 'ue4ss/mods/mods.json') {
+                    continue
+                }
             }
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $fileTarget, $true)
         }
@@ -138,12 +223,29 @@ function Expand-Ue4ssZipSafe {
 
 function Update-Ue4ssEngineVersion {
     param([string]$IniPath)
-    $raw = [System.IO.File]::ReadAllText($IniPath, [System.Text.Encoding]::UTF8)
-    $hasBom = $false
     $bytes = [System.IO.File]::ReadAllBytes($IniPath)
+    $enc = $null
+    $raw = ''
+
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
-        $hasBom = $true
-        $raw = $raw.TrimStart([char]0xFEFF)
+        $enc = New-Object System.Text.UTF8Encoding($true)
+        $raw = $enc.GetString($bytes).TrimStart([char]0xFEFF)
+    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        $enc = [System.Text.Encoding]::Unicode
+        $raw = $enc.GetString($bytes).TrimStart([char]0xFEFF)
+    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+        $enc = [System.Text.Encoding]::BigEndianUnicode
+        $raw = $enc.GetString($bytes).TrimStart([char]0xFEFF)
+    } else {
+        try {
+            $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+            $raw = $strictUtf8.GetString($bytes)
+            $enc = New-Object System.Text.UTF8Encoding($false)
+        } catch {
+            # 含本地 ANSI/GBK 注释时保留系统默认代码页，避免解码乱码写坏原配置
+            $enc = [System.Text.Encoding]::Default
+            $raw = $enc.GetString($bytes)
+        }
     }
 
     $newline = if ($raw.Contains("`r`n")) { "`r`n" } else { "`n" }
@@ -156,7 +258,7 @@ function Update-Ue4ssEngineVersion {
     $sectionEnd = $lines.Count
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $trim = $lines[$i].Trim()
-        if ($trim -match '^\[([^\]]+)\]$') {
+        if ($trim -match '^\[([^\]]+)\]\s*(?:;.*)?$') {
             $secName = $Matches[1].Trim()
             if ($sectionStart -ge 0) {
                 $sectionEnd = $i
@@ -198,8 +300,13 @@ function Update-Ue4ssEngineVersion {
         }
 
         if ($majorIdx -ge 0) {
-            if ($lines[$majorIdx] -ne 'MajorVersion = 4') {
-                $lines[$majorIdx] = 'MajorVersion = 4'
+            $majorTrim = $lines[$majorIdx].Trim()
+            if ($majorTrim -notmatch '^MajorVersion\s*=\s*4\s*(?:;.*)?$') {
+                if ($majorTrim -match '^MajorVersion\s*=[^;]*(;.*)$') {
+                    $lines[$majorIdx] = "MajorVersion = 4 $($Matches[1])"
+                } else {
+                    $lines[$majorIdx] = 'MajorVersion = 4'
+                }
                 $changed = $true
             }
         } else {
@@ -210,8 +317,13 @@ function Update-Ue4ssEngineVersion {
         }
 
         if ($minorIdx -ge 0) {
-            if ($lines[$minorIdx] -ne 'MinorVersion = 27') {
-                $lines[$minorIdx] = 'MinorVersion = 27'
+            $minorTrim = $lines[$minorIdx].Trim()
+            if ($minorTrim -notmatch '^MinorVersion\s*=\s*27\s*(?:;.*)?$') {
+                if ($minorTrim -match '^MinorVersion\s*=[^;]*(;.*)$') {
+                    $lines[$minorIdx] = "MinorVersion = 27 $($Matches[1])"
+                } else {
+                    $lines[$minorIdx] = 'MinorVersion = 27'
+                }
                 $changed = $true
             }
         } else {
@@ -232,19 +344,37 @@ function Update-Ue4ssEngineVersion {
     }
 
     $outText = [string]::Join($newline, $lines)
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($IniPath, $outText, $utf8NoBom)
+    [System.IO.File]::WriteAllText($IniPath, $outText, $enc)
     return @{ Changed = $true; BackupCreated = $backupCreated }
 }
 
+function Get-RunningAstroneerProcesses {
+    $hits = New-Object System.Collections.Generic.List[object]
+    $procs = Get-Process -Name 'Astro', 'Astro-Win64-Shipping' -ErrorAction SilentlyContinue
+    foreach ($proc in $procs) {
+        if ($proc.Name -ieq 'Astro-Win64-Shipping') {
+            $hits.Add($proc)
+            continue
+        }
+        # 对名为 Astro 的进程核验路径，避免误拦截罗技/Astro 耳机驱动等同名后台程序
+        $procPath = ''
+        try { $procPath = $proc.Path } catch {}
+        if (-not [string]::IsNullOrWhiteSpace($procPath) -and $procPath -match '(?i)(\\ASTRONEER\\|\\Astro\\Binaries\\|\\SystemEraSoftworks)') {
+            $hits.Add($proc)
+        }
+    }
+    return $hits
+}
+
+try {
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host '  Astroneer - Spherical Flatten 辅助安装脚本 (纯本地明文)' -ForegroundColor Cyan
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host ''
 
 # 1. 游戏进程安全守卫
-$running = Get-Process -Name 'Astro', 'Astro-Win64-Shipping' -ErrorAction SilentlyContinue
-if ($running) {
+$running = Get-RunningAstroneerProcesses
+if ($running.Count -gt 0) {
     $names = ($running | ForEach-Object { "$($_.Name) (PID $($_.Id))" }) -join ', '
     Write-Host "[错误] 检测到 Astroneer 正在运行：$names" -ForegroundColor Red
     Write-Host '请先正常退出游戏，再重新运行本脚本。' -ForegroundColor Yellow
@@ -305,20 +435,43 @@ Write-Host "[1/4] 目标游戏目录：$targetBinDir" -ForegroundColor Green
 
 # 4. 检测 UE4SS 就位，必要时解压脚本同目录下的本地 UE4SS 压缩包
 $dwmapiPath = Join-Path $targetBinDir 'dwmapi.dll'
-$ue4ssDirPath = Join-Path $targetBinDir 'ue4ss'
+$ue4ssCoreDllPath = Join-Path $targetBinDir 'ue4ss\UE4SS.dll'
+$legacyRootUe4ssDll = Join-Path $targetBinDir 'UE4SS.dll'
+$legacyRootUe4ssIni = Join-Path $targetBinDir 'UE4SS-settings.ini'
 $iniPath = Join-Path $targetBinDir 'ue4ss\UE4SS-settings.ini'
 $ue4ssStatus = '已存在，跳过解压'
 
-if (-not (Test-Path -LiteralPath $dwmapiPath) -or -not (Test-Path -LiteralPath $iniPath)) {
-    # 防止静默覆盖其他注入工具（如 ReShade / 代理加载器）自带的 dwmapi.dll
-    $hasExistingForeignDll = (Test-Path -LiteralPath $dwmapiPath) -and (-not (Test-Path -LiteralPath $ue4ssDirPath))
+# 拦截旧版 RE-UE4SS v3.x 根目录残留（避免与 v4.0.0 新旧两套 UE4SS.dll 混放崩溃）
+if (Test-Path -LiteralPath $legacyRootUe4ssDll) {
+    if ($NonInteractive) {
+        Write-Host "[错误] 检测到游戏根目录存在旧版 RE-UE4SS v3.x 残留文件（$legacyRootUe4ssDll），请先清理后再安装 v4.0.0。" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host ''
+    Write-Host '[警告] 检测到游戏 Win64 根目录存在旧版 RE-UE4SS v3.x 的 UE4SS.dll！' -ForegroundColor Yellow
+    Write-Host '直接混装 v4.0.0 可能导致启动冲突或崩溃。' -ForegroundColor Yellow
+    $bakAns = Read-Host '是否将其备份为 *.v3.bak 并继续安装 RE-UE4SS v4.0.0？[y/N]'
+    if ($bakAns.Trim() -notmatch '^(y|yes)$') {
+        Write-Host '已取消操作，未改动旧版文件。' -ForegroundColor Gray
+        exit 1
+    }
+    Move-Item -LiteralPath $legacyRootUe4ssDll -Destination "$legacyRootUe4ssDll.v3.bak" -Force
+    if (Test-Path -LiteralPath $legacyRootUe4ssIni) {
+        Move-Item -LiteralPath $legacyRootUe4ssIni -Destination "$legacyRootUe4ssIni.v3.bak" -Force
+    }
+    Write-Host '已将旧版根目录文件备份为 *.v3.bak。' -ForegroundColor Green
+}
+
+if (-not (Test-Path -LiteralPath $dwmapiPath) -or -not (Test-Path -LiteralPath $ue4ssCoreDllPath) -or -not (Test-Path -LiteralPath $iniPath)) {
+    # 防止静默覆盖其他注入工具（如 ReShade / 代理加载器）自带的 dwmapi.dll；以 ue4ss\UE4SS.dll 为判定基准
+    $hasExistingForeignDll = (Test-Path -LiteralPath $dwmapiPath) -and (-not (Test-Path -LiteralPath $ue4ssCoreDllPath)) -and (-not (Test-Path -LiteralPath $legacyRootUe4ssDll))
     if ($hasExistingForeignDll) {
         if ($NonInteractive) {
             Write-Host "[错误] 检测到目录中已存在非 UE4SS 的 dwmapi.dll（可能为 ReShade 等其他注入工具），为避免破坏原有工具已拒绝覆盖。" -ForegroundColor Red
             exit 1
         }
         Write-Host ''
-        Write-Host '[警告] 检测到目录中已存在 dwmapi.dll，但不存在 ue4ss\ 文件夹！' -ForegroundColor Yellow
+        Write-Host '[警告] 检测到目录中已存在 dwmapi.dll，但未找到 ue4ss\UE4SS.dll！' -ForegroundColor Yellow
         Write-Host '该文件可能属于 ReShade 或其他注入工具，直接覆盖会导致原有工具失效。' -ForegroundColor Yellow
         $owAns = Read-Host '是否将其备份为 dwmapi.dll.bak 并继续安装 RE-UE4SS？[y/N]'
         if ($owAns.Trim() -notmatch '^(y|yes)$') {
@@ -338,13 +491,13 @@ if (-not (Test-Path -LiteralPath $dwmapiPath) -or -not (Test-Path -LiteralPath $
         Write-Host "发现本地前置框架压缩包：$($zipCandidates[0].Name)，正在解压..." -ForegroundColor Cyan
         $skippedIni = Expand-Ue4ssZipSafe -ZipPath $chosenZip -DestDir $targetBinDir
         if ($skippedIni) {
-            $ue4ssStatus = "已从 $($zipCandidates[0].Name) 解压（保留原有 UE4SS-settings.ini）"
+            $ue4ssStatus = "已从 $($zipCandidates[0].Name) 解压（保留原有 UE4SS-settings.ini 与 mods.txt）"
         } else {
             $ue4ssStatus = "已从 $($zipCandidates[0].Name) 解压"
         }
     } else {
         Write-Host ''
-        Write-Host '[缺少前置框架] 游戏目录中未检测到 RE-UE4SS (dwmapi.dll / ue4ss\UE4SS-settings.ini)。' -ForegroundColor Yellow
+        Write-Host '[缺少前置框架] 游戏目录中未检测到 RE-UE4SS (dwmapi.dll / ue4ss\UE4SS.dll / ue4ss\UE4SS-settings.ini)。' -ForegroundColor Yellow
         Write-Host '请前往以下地址下载 UE4SS_v4.0.0.zip（不要选 zDEV- 开发版）：' -ForegroundColor White
         Write-Host '  https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0' -ForegroundColor Cyan
         Write-Host "将下载好的 UE4SS_v4.0.0.zip 直接放到本脚本所在文件夹（$PSScriptRoot），再重新双击 Install.bat 即可自动解压。" -ForegroundColor White
@@ -426,3 +579,14 @@ Write-Host '    3. 对准基准地面按 Home 锁定 / 解锁统一海拔半径'
 Write-Host '    如需改键或手动切换中/英文提示，可编辑 ue4ss\Mods\SphericalFlatten\config.lua' -ForegroundColor Gray
 Write-Host '============================================================' -ForegroundColor Cyan
 exit 0
+} catch [System.UnauthorizedAccessException] {
+    Write-Host ''
+    Write-Host '[权限不足] 无法写入目标游戏目录（例如位于 C:\Program Files 下的受保护路径）。' -ForegroundColor Red
+    Write-Host '请右键 Install.bat 选择“以管理员身份运行”，或检查安全软件是否拦截了写入操作。' -ForegroundColor Yellow
+    Write-Host "详细信息：$($_.Exception.Message)" -ForegroundColor Gray
+    exit 1
+} catch {
+    Write-Host ''
+    Write-Host "[错误] 安装过程发生异常：$($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
