@@ -125,6 +125,8 @@ local State = {
     lastPlanetScanClock = -10,     -- GetPlanetCenter 兜底 FindAllOf 冷却时间戳（0.5s）
     inSelfDeformCall = false,      -- 主动调用 DoDeformation / ServerDoDeformation 重入守卫
     sawServerRpcInThisCall = false, -- 客机预测时检测游戏内部是否已自动发送 ServerDoDeformation
+    clientOverrideRpcPawn = nil,    -- 客机免土壤模式下供 ServerDoDeformation Pre-Hook 原地替换为 pawn 的临时引用（调用后即清零）
+    lastRpcInstOverrideOk = nil,    -- 调试标记：记录最近一次客机免土壤 RPC 的 Instigator 替换结果
     lastClientSubmitClock = 0,     -- 客机 30Hz 节流时间戳
     lastFuseWarnClock = 0,         -- 100m 熔断警告限频时间戳
     lastErrorLogClock = -10,       -- 主动变形失败日志限频时间戳（2.0s）
@@ -1233,6 +1235,8 @@ local function NotifyGameStateObserved(gs)
         State.lastClientSubmitClock = 0
         State.lastActiveDeformClock = 0
         State.inSelfDeformCall = false
+        State.clientOverrideRpcPawn = nil
+        State.lastRpcInstOverrideOk = nil
         State.brushMaterialStale = true
         State.staleBrushMaterialValue = nil
         State.cachedPC = nil
@@ -1939,6 +1943,31 @@ local function ReadOwningCharacterRaw(tool)
     return tool.OwningCharacter
 end
 
+local function CallHasAuthorityRaw(controller, gs)
+    if IsValidUObject(controller) and controller.HasAuthority then
+        return controller:HasAuthority()
+    elseif IsValidUObject(gs) and gs.HasAuthority then
+        return gs:HasAuthority()
+    end
+    return true
+end
+
+local function CallGsDoDeformationRaw(gs, deformParams)
+    gs:DoDeformation(deformParams, false)
+end
+
+local function CallControllerServerDeformRaw(controller, deformParams)
+    controller:ServerDoDeformation(deformParams)
+end
+
+local function WriteStructInstigatorRaw(paramsStruct, obj)
+    paramsStruct.Instigator = obj
+end
+
+local function ReadStructInstigatorRaw(paramsStruct)
+    return paramsStruct.Instigator
+end
+
 -- 从 toolHit / tool.HitLocation 提取有效命中点；若 bBlockingHit == false（指向天空/虚空）则严禁回退旧坐标
 local function ExtractHitPosition(tool, toolHit)
     if toolHit ~= nil then
@@ -2170,14 +2199,7 @@ local function OnHandleTerrainTool(Context, ControllerParam, ToolHitParam, Click
 
         -- 判定权威端（房主 / 单人）vs 联机客机
         local isAuthority = true
-        local okAuth, authVal = pcall(function()
-            if IsValidUObject(controller) and controller.HasAuthority then
-                return controller:HasAuthority()
-            elseif IsValidUObject(gs) and gs.HasAuthority then
-                return gs:HasAuthority()
-            end
-            return true
-        end)
+        local okAuth, authVal = pcall(CallHasAuthorityRaw, controller, gs)
         if okAuth and type(authVal) == "boolean" then
             isAuthority = authVal
         end
@@ -2218,11 +2240,11 @@ local function OnHandleTerrainTool(Context, ControllerParam, ToolHitParam, Click
         end
 
         local effectiveOp = opNum
-        local useToolInstigator = (State.consumeSoil == true)
+        local wantSoilUse = (State.consumeSoil == true)
         local noResourceCollection = false
         local sedAvail = nil
 
-        if useToolInstigator then
+        if wantSoilUse then
             local isCreative = IsCreativeModeActiveSafe(gs)
             if isCreative then
                 noResourceCollection = IsCreativeNoResourceCollection(controller)
@@ -2241,71 +2263,76 @@ local function OnHandleTerrainTool(Context, ControllerParam, ToolHitParam, Click
             end
         end
 
+        -- 客机统一以 Instigator=tool 调用 gs:DoDeformation 触发原生序列号 + 自动 RPC + 零延迟本地预测；
+        -- 权威端按土壤开关路由（耗土传 tool，免土传 pawn）
+        local localUseToolInstigator = wantSoilUse or (not isAuthority)
         local deformParams, scale, intensity, hardness, instTag = BuildDeformParamsTable(
-            fieldsMap, fieldCount, tool, pawn, newPos, newNormal, effectiveOp, dt, useToolInstigator, noResourceCollection
+            fieldsMap, fieldCount, tool, pawn, newPos, newNormal, effectiveOp, dt, localUseToolInstigator, noResourceCollection
         )
 
         local okCall, errCall = false, "no_target"
         local localOk, rpcOk = false, false
         local callPath = "UNKNOWN"
+        local wantClientFreeSoilRpc = (not isAuthority) and (not wantSoilUse) and IsValidUObject(pawn)
 
         -- 使用重入守卫包裹主动调用，防止自己 Hook 自己重复计算
         State.inSelfDeformCall = true
         State.sawServerRpcInThisCall = false
-        local okWrap, errWrap = pcall(function()
-            if isAuthority then
-                callPath = "HOST:DoDeformation"
-                if IsValidUObject(gs) then
-                    okCall, errCall = pcall(function()
-                        gs:DoDeformation(deformParams, false)
-                    end)
-                    localOk = okCall
-                else
-                    errCall = "no_gamestate"
+        State.clientOverrideRpcPawn = wantClientFreeSoilRpc and pawn or nil
+        State.lastRpcInstOverrideOk = nil
+
+        if isAuthority then
+            callPath = "HOST:DoDeformation"
+            if IsValidUObject(gs) then
+                okCall, errCall = pcall(CallGsDoDeformationRaw, gs, deformParams)
+                localOk = okCall
+            else
+                errCall = "no_gamestate"
+            end
+        else
+            -- 客机原生闭环：统一以 Instigator=tool 调用 gs:DoDeformation 触发原生序列号 + 自动 RPC + 零延迟本地预测；
+            -- 免土壤模式下由 ServerDoDeformation Pre-Hook 将发往房主的副本 Instigator 原地替换为 pawn
+            if IsValidUObject(gs) then
+                local okL, errL = pcall(CallGsDoDeformationRaw, gs, deformParams)
+                localOk = okL
+                if not okL then
+                    errCall = "local:" .. tostring(errL)
                 end
             else
-                -- 客机双通道：1) 先执行本地预测刷新客机视角体素 Mesh
-                if IsValidUObject(gs) then
-                    local okL, errL = pcall(function()
-                        gs:DoDeformation(deformParams, false)
-                    end)
-                    localOk = okL
-                    if not okL then
-                        errCall = "local:" .. tostring(errL)
-                    end
-                else
-                    errCall = "no_local_gamestate"
-                end
-
-                -- 2) 若 gs:DoDeformation 内部未顺带触发 ServerDoDeformation，再补发一次 RPC 同步给房主
-                if State.sawServerRpcInThisCall then
-                    rpcOk = true
-                    callPath = "CLIENT:LocalPredict(AutoRPC)"
-                    okCall = localOk
-                else
-                    callPath = "CLIENT:LocalPredict+ServerRPC"
-                    if IsValidUObject(controller) and controller.ServerDoDeformation then
-                        local okR, errR = pcall(function()
-                            controller:ServerDoDeformation(deformParams)
-                        end)
-                        rpcOk = okR
-                        if not okR then
-                            errCall = tostring(errCall) .. "|rpc:" .. tostring(errR)
-                        end
-                    else
-                        errCall = tostring(errCall) .. "|no_controller_rpc"
-                    end
-                    okCall = (localOk and rpcOk)
-                end
+                errCall = "no_local_gamestate"
             end
-        end)
+
+            if State.sawServerRpcInThisCall then
+                rpcOk = true
+                callPath = wantClientFreeSoilRpc and "CLIENT:NativePredict(AutoRPC:FreeSoil)" or "CLIENT:NativePredict(AutoRPC)"
+                okCall = localOk
+                if wantClientFreeSoilRpc then
+                    instTag = string.format("%s->rpc:pawn(%s)", tostring(instTag), tostring(State.lastRpcInstOverrideOk))
+                end
+            else
+                -- 极端兜底：若内部未自动触发 ServerDoDeformation，再手动补发一次 RPC（免土模式切回 pawn 防房主误扣土）
+                callPath = "CLIENT:LocalPredict+FallbackRPC"
+                if wantClientFreeSoilRpc and (fieldsMap.Instigator ~= nil or fieldCount == 0) then
+                    deformParams.Instigator = pawn
+                    instTag = "tool->fallback:pawn"
+                end
+                if IsValidUObject(controller) and controller.ServerDoDeformation then
+                    local okR, errR = pcall(CallControllerServerDeformRaw, controller, deformParams)
+                    rpcOk = okR
+                    if not okR then
+                        errCall = tostring(errCall) .. "|rpc:" .. tostring(errR)
+                    end
+                else
+                    errCall = tostring(errCall) .. "|no_controller_rpc"
+                end
+                okCall = (localOk and rpcOk)
+            end
+        end
+
         State.inSelfDeformCall = false
+        State.clientOverrideRpcPawn = nil
         -- 调用完成后立即清空复用表中的 UObject 引用，防止跨帧持有悬空对象指针
         deformParams.Instigator = nil
-        if not okWrap then
-            okCall = false
-            errCall = "wrap:" .. tostring(errWrap)
-        end
 
         if okCall then
             if State.activeDeformLogCount < 10 then
@@ -2316,7 +2343,7 @@ local function OnHandleTerrainTool(Context, ControllerParam, ToolHitParam, Click
                     "主动 %s #%d [%s] ok=%s(L:%s R:%s) suppress=%s(%s) | soil=%s effOp=%d sed=%s inst=%s | d=%.2f->R=%.2f dt=%.3f s=%.1f i=%.2f h=%d mat=%s seq=%s | pos=%s n=%s | tool(%s/%s) hit(%s/%s)",
                     callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
                     tostring(okSuppress), tostring(errSuppress),
-                    tostring(useToolInstigator), effectiveOp, sedStr, tostring(instTag),
+                    tostring(wantSoilUse), effectiveOp, sedStr, tostring(instTag),
                     d, targetR, dt, scale, intensity, hardness, tostring(deformParams.MaterialIndex), tostring(deformParams.SequenceNumber),
                     FormatVec(newPos), FormatVec(newNormal),
                     tostring(okToolL), tostring(okToolN),
@@ -2324,7 +2351,7 @@ local function OnHandleTerrainTool(Context, ControllerParam, ToolHitParam, Click
                 ), string.format(
                     "%s #%d [%s] ok=%s(L:%s R:%s) soil=%s effOp=%d sed=%s inst=%s dt=%.3f mat=%s",
                     callPath, State.activeDeformLogCount, opName, tostring(okCall), tostring(localOk), tostring(rpcOk),
-                    tostring(useToolInstigator), effectiveOp, sedStr, tostring(instTag), dt, tostring(deformParams.MaterialIndex)
+                    tostring(wantSoilUse), effectiveOp, sedStr, tostring(instTag), dt, tostring(deformParams.MaterialIndex)
                 ))
             end
         elseif (now - State.lastErrorLogClock) >= 2.0 then
@@ -2333,12 +2360,48 @@ local function OnHandleTerrainTool(Context, ControllerParam, ToolHitParam, Click
             Log(string.format(
                 "主动变形失败 %s [%s] err=%s (L:%s R:%s) | soil=%s effOp=%d inst=%s d=%.2f->R=%.2f dt=%.3f seq=%s",
                 callPath, opName, tostring(errCall), tostring(localOk), tostring(rpcOk),
-                tostring(useToolInstigator), effectiveOp, tostring(instTag), d, targetR, dt, tostring(deformParams.SequenceNumber)
+                tostring(wantSoilUse), effectiveOp, tostring(instTag), d, targetR, dt, tostring(deformParams.SequenceNumber)
             ), string.format(
                 "FAIL %s [%s] err=%s",
                 callPath, opName, tostring(errCall)
             ))
         end
+    end
+end
+
+-- 具名回调：/Script/Astro.AstroPlayerController:ServerDoDeformation
+-- 1) 标记 gs:DoDeformation 内部已触发自动 RPC，防双发；
+-- 2) 客机免土壤模式下，将即将序列化发往房主的 params 副本 Instigator 原地替换为 pawn（不干扰本地预测与原生序列号）
+local function OnServerDoDeformation(Context, ParamsParam)
+    if not State.inSelfDeformCall then return end
+    State.sawServerRpcInThisCall = true
+
+    local overridePawn = State.clientOverrideRpcPawn
+    if overridePawn == nil or not IsValidUObject(overridePawn) then return end
+
+    local pStruct = UnwrapParam(ParamsParam)
+    if pStruct == nil then
+        State.lastRpcInstOverrideOk = false
+        return
+    end
+
+    local okWrite = pcall(WriteStructInstigatorRaw, pStruct, overridePawn)
+    if not okWrite then
+        State.lastRpcInstOverrideOk = false
+        return
+    end
+
+    if State.activeDeformLogCount < 10 then
+        local okRead, curInst = pcall(ReadStructInstigatorRaw, pStruct)
+        if okRead and IsValidUObject(curInst) then
+            local a1 = SafeGetAddress(curInst)
+            local a2 = SafeGetAddress(overridePawn)
+            State.lastRpcInstOverrideOk = (a1 ~= nil and a1 == a2)
+        else
+            State.lastRpcInstOverrideOk = true
+        end
+    else
+        State.lastRpcInstOverrideOk = true
     end
 end
 
@@ -2368,11 +2431,13 @@ local function OnServerEndDeforming(Context)
 end
 
 local function SetupHooks()
-    -- 1. 客机预测防双倍发包标记：/Script/Astro.AstroPlayerController:ServerDoDeformation
+    -- 1. 客机原生同步防双发 + 免土壤 RPC Instigator 替换（外层具名 pcall 异常隔离）
     TryRegisterHook("ServerDoDeformation", "/Script/Astro.AstroPlayerController:ServerDoDeformation",
-        function()
-            if State.inSelfDeformCall then
-                State.sawServerRpcInThisCall = true
+        function(Context, ParamsParam)
+            local ok, err = pcall(OnServerDoDeformation, Context, ParamsParam)
+            if not ok then
+                Log("ServerDoDeformation Hook 异常: " .. tostring(err),
+                    "ERR ServerDoDeformation: " .. tostring(err))
             end
         end
     )
