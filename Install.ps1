@@ -349,16 +349,43 @@ function Update-Ue4ssEngineVersion {
 }
 
 function Get-RunningAstroneerProcesses {
+    param([string]$TargetBinDir = '')
+    $targetNorm = ''
+    $rootNorm = ''
+    if (-not [string]::IsNullOrWhiteSpace($TargetBinDir)) {
+        $targetNorm = [System.IO.Path]::GetFullPath($TargetBinDir).TrimEnd('\', '/') + '\'
+        if ($targetNorm -match '(?i)^(.*\\)Astro\\Binaries\\Win64\\$') {
+            $rootNorm = $Matches[1]
+        }
+    }
+
     $hits = New-Object System.Collections.Generic.List[object]
     $procs = Get-Process -Name 'Astro', 'Astro-Win64-Shipping' -ErrorAction SilentlyContinue
     foreach ($proc in $procs) {
+        $procPath = ''
+        try { $procPath = $proc.Path } catch {}
+
+        if (-not [string]::IsNullOrWhiteSpace($targetNorm)) {
+            # 指定目标目录时：路径可读且明确属于其他目录则不误拦；路径不可读时保守拦截
+            if ([string]::IsNullOrWhiteSpace($procPath)) {
+                $hits.Add($proc)
+                continue
+            }
+            $matchesTarget = $procPath.StartsWith($targetNorm, [System.StringComparison]::OrdinalIgnoreCase)
+            if (-not $matchesTarget -and -not [string]::IsNullOrWhiteSpace($rootNorm)) {
+                $matchesTarget = $procPath.StartsWith($rootNorm, [System.StringComparison]::OrdinalIgnoreCase)
+            }
+            if ($matchesTarget) {
+                $hits.Add($proc)
+            }
+            continue
+        }
+
         if ($proc.Name -ieq 'Astro-Win64-Shipping') {
             $hits.Add($proc)
             continue
         }
         # 对名为 Astro 的进程核验路径，避免误拦截罗技/Astro 耳机驱动等同名后台程序
-        $procPath = ''
-        try { $procPath = $proc.Path } catch {}
         if (-not [string]::IsNullOrWhiteSpace($procPath) -and $procPath -match '(?i)(\\ASTRONEER\\|\\Astro\\Binaries\\|\\SystemEraSoftworks)') {
             $hits.Add($proc)
         }
@@ -372,13 +399,15 @@ Write-Host '  Astroneer - Spherical Flatten 辅助安装脚本 (纯本地明文)
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host ''
 
-# 1. 游戏进程安全守卫
-$running = Get-RunningAstroneerProcesses
-if ($running.Count -gt 0) {
-    $names = ($running | ForEach-Object { "$($_.Name) (PID $($_.Id))" }) -join ', '
-    Write-Host "[错误] 检测到 Astroneer 正在运行：$names" -ForegroundColor Red
-    Write-Host '请先正常退出游戏，再重新运行本脚本。' -ForegroundColor Yellow
-    exit 1
+# 1. 游戏进程安全守卫（未显式指定 -GameBinDir 时直接全局拦截；指定时延后至目录解析后按目标目录精确核验）
+if ([string]::IsNullOrWhiteSpace($GameBinDir)) {
+    $running = Get-RunningAstroneerProcesses
+    if ($running.Count -gt 0) {
+        $names = ($running | ForEach-Object { "$($_.Name) (PID $($_.Id))" }) -join ', '
+        Write-Host "[错误] 检测到 Astroneer 正在运行：$names" -ForegroundColor Red
+        Write-Host '请先正常退出游戏，再重新运行本脚本。' -ForegroundColor Yellow
+        exit 1
+    }
 }
 
 # 2. 插件源码完整性检查
@@ -430,6 +459,15 @@ if (-not [string]::IsNullOrWhiteSpace($GameBinDir)) {
 if ([string]::IsNullOrEmpty($targetBinDir) -or -not (Test-Path -LiteralPath (Join-Path $targetBinDir 'Astro-Win64-Shipping.exe'))) {
     Write-Host '[错误] 无效的游戏目录（未找到 Astro-Win64-Shipping.exe）。' -ForegroundColor Red
     exit 1
+}
+if (-not [string]::IsNullOrWhiteSpace($GameBinDir)) {
+    $running = Get-RunningAstroneerProcesses -TargetBinDir $targetBinDir
+    if ($running.Count -gt 0) {
+        $names = ($running | ForEach-Object { "$($_.Name) (PID $($_.Id))" }) -join ', '
+        Write-Host "[错误] 检测到 Astroneer 正在运行：$names" -ForegroundColor Red
+        Write-Host '请先正常退出游戏，再重新运行本脚本。' -ForegroundColor Yellow
+        exit 1
+    }
 }
 Write-Host "[1/4] 目标游戏目录：$targetBinDir" -ForegroundColor Green
 

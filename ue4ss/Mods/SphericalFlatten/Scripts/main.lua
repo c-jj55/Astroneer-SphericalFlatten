@@ -10,7 +10,7 @@
 --   Ctrl+R        UE4SS 热重载 Lua 脚本（需在 UE4SS-settings.ini 开启 EnableHotReloadSystem = 1）
 
 local MOD_NAME = "SphericalFlatten"
-local MOD_VERSION = "0.9.0"
+local MOD_VERSION = "0.9.1"
 
 -- 客机联机 RPC 节流间隔（约 30Hz）、跨星球安全熔断阈值（100m = 10000cm）与日志轮转阈值（512KB）
 local CLIENT_SUBMIT_INTERVAL = 0.033

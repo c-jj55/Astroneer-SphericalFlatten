@@ -1,6 +1,6 @@
-# Astroneer - Spherical Flatten (`v0.9.0`)
+# Astroneer - Spherical Flatten (`v0.9.1`)
 
-> **English:** A lightweight **UE4SS Lua mod** for *Astroneer* that flattens terrain along each planet's true curvature instead of a flat tangent plane. Features altitude lock (`Home`), vanilla soil use with optional free-soil mode, instant auto-detected **EN / ZH** in-game toasts & UI sounds, custom keys (`config.lua`), and multiplayer support (**client support experimental**). Requires [RE-UE4SS v4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled). Full English page & manual download also available on **[Nexus Mods](https://www.nexusmods.com/astroneer/mods/261)**.
+> **English:** A lightweight **UE4SS Lua mod** for *Astroneer* that flattens terrain along each planet's true curvature instead of a flat tangent plane. Features altitude lock (`Home`), vanilla soil use with optional free-soil mode, instant auto-detected **EN / ZH** in-game toasts & UI sounds, custom keys (`config.lua`), and multiplayer support (**host verified; client tested in 2-player Steam co-op**). Requires [RE-UE4SS v4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (not bundled). Full English page & manual download also available on **[Nexus Mods](https://www.nexusmods.com/astroneer/mods/261)**.
 
 ## 效果展示
 
@@ -35,7 +35,7 @@
 - **一键锁定海拔（`Home`）**：锁高后松手、绕开平台或走到基地另一端，都能按同一高度无缝衔接。
 - **不改 `.pak`、不改存档格式、免开 CE**：纯 Lua 脚本，不依赖固定内存地址（小更新不易失效）；卸载无格式残留；挖土 / 堆土 / 喷漆模式自动放行；默认铺出原版标准硬度的泥土，并支持沿用地形分析仪或创造模式当前已激活的地表颜色。
 - **原版土壤消耗（可切免土模式）**：默认和原版一样填坑耗土、削坡攒土并顺带采矿（没土时只削高不填低）；想大面积无消耗平地时，可在 `config.lua` 关掉或绑个快捷键随时切。
-- **防误操作保护**：换星球或切换存档自动解锁旧高度；当前位置与锁定高度相差超过 **100 米**时自动拦截，避免顺手把地形拉坏。
+- **防误操作保护**：换星球或退回主菜单切换存档时自动重置开关与旧锁定高度；准星指向天空时不误改地面；当前位置与锁定高度相差超过 **100 米**时自动拦截，避免顺手把地形拉坏。
 - **原生气泡与音效 + 自动中英文**：直接复用游戏自带的顶部提示气泡和官方 UI 轻音效，即时切换不排队、支持独占全屏，自动跟随游戏语言显示中文或英文。
 - **极简 `config.lua` 配置**：6 项纯文本开关，改快捷键、切提示语言、开关土壤消耗都在一个文件里。
 
@@ -47,8 +47,8 @@
 | :--- | :--- |
 | 游戏版本 | **Steam `1.47.12.0 Shipping`**（Unreal Engine `4.27`） |
 | 运行框架 | **RE-UE4SS `v4.0.0`**（需单独下载，本仓库不打包第三方二进制） |
-| 测试覆盖 | 核心球面整平已在作者与朋友的两台 Windows Steam 电脑验证；地形硬度与取色兼容、土壤消耗及免土切换、双语原生气泡与自定义配置均已在作者本机单人 / 房主实测通过 |
-| 联机状态 | **房主已实测可用**（队友免装即可看到同步地形）；**客机端属实验性支持**，尚待更多联机实测 |
+| 测试覆盖 | 核心球面整平、土壤消耗及免土切换已在作者与朋友的两台 Windows Steam 电脑完成双人联机（房主 + 客机）基础实测；标准泥土硬度与取色兼容、双语原生气泡、切档与热重载状态重置及自定义配置均已在作者本机实测通过 |
+| 联机状态 | **房主稳定可用**（队友免装即可看到同步地形）；**客机端已在双人 Steam 联机下实测可用**（`v0.9.1` 改善了客机整平同步与免土模式兼容），目前测试规模仍较轻量，跨网高延迟或多人大档建议先开小档体验 |
 | 其他平台 | 其他版本号与 **XGP（Microsoft Store）版未测试**，不保证兼容 |
 
 ---
@@ -103,13 +103,13 @@ Astro\Binaries\Win64\
 
 </details>
 
-### 从旧版升级（`v0.6.x / v0.7.x / v0.8.x` → `v0.9.0`）
+### 从旧版升级（`v0.6.x ~ v0.9.0` → `v0.9.1`）
 
 无需重装 UE4SS。先**完全退出游戏**（若曾开启 `v0.6.x` 外部浮窗也一并关掉）：
 
 - **一键升级**：下载新版解压，双击 **`Install.bat`** 回车即可，会自动保留原有 `config.lua` 并清理旧版浮窗文件。
 - **手动覆盖**：用新版 `ue4ss\` 覆盖到 `Astro\Binaries\Win64\`（**改过 `config.lua` 请先备份或跳过该文件**）。从 `v0.6.x` 升级可顺手删掉旧文件：`StartOverlay.vbs`、`overlay.ps1`、`status.txt`。
-- **老玩家留意（默认改为耗土）**：升级会保留你原来的 `config.lua`，但 `v0.9.0` 起默认改为**按原版消耗与收集土壤**。想继续像以前一样免土壤铺地的话，打开 `config.lua` 在 `return { ... }` 里补一行 `consumeSoil = false,` 就行（想在游戏里按键随时切，再加一行 `soilToggleKey = "END",`）。
+- **老玩家留意（`v0.8.x` 及更早版本升级）**：`v0.9.0` 升 `v0.9.1` 配置完全兼容无需改动；如果你是从 `v0.8.x` 或更早版本直接升上来的，保留旧 `config.lua` 后默认会改为**按原版消耗与收集土壤**。想继续像以前一样免土壤铺地的话，打开 `config.lua` 在 `return { ... }` 里补一行 `consumeSoil = false,` 就行（想在游戏里按键随时切，再加一行 `soilToggleKey = "END",`）。
 
 ---
 
@@ -137,7 +137,7 @@ Astro\Binaries\Win64\
 - `consumeSoil`：`true`（默认，按原版填坑耗土、削坡攒土并顺带采矿）或 `false`（免土壤模式，不耗土不攒土，也不吸沿途杂矿）
 - `soilToggleKey`：游戏内切换土壤模式的快捷键（默认 `""` 不绑键防误触，需要时可填 `"END"` 等单键）
 
-> 支持常见单键别名（如 `Insert`、`Delete`、`PageUp`、`PageDown`、`Enter`、数字 `0`~`9`、`F1`~`F12` 及小键盘），**请避开原版占用的 `F6` / `F7`**。改完重启游戏生效；若你在 `UE4SS-settings.ini` 开启了 `EnableHotReloadSystem = 1`，也可游戏内按一次 `Ctrl + R` 热重载。
+> 支持常见单键别名（如 `Insert`、`Delete`、`PageUp`、`PageDown`、`Enter`、数字 `0`~`9`、`F1`~`F12` 及小键盘），**请避开原版占用的 `F6` / `F7`**。改完重启游戏生效；若你在 `UE4SS-settings.ini` 开启了 `EnableHotReloadSystem = 1`，也可游戏内按一次 `Ctrl + R` 热重载（重载后会弹出提示气泡并将球面整平重置为关闭，按 `Insert` 重新开启即可）。
 
 ---
 
@@ -145,7 +145,7 @@ Astro\Binaries\Win64\
 
 - **仅房主安装，队友不装（推荐）**：房主可正常使用球面整平，队友什么都不用装，也能实时看到平滑同步的球面地形。
 - **房主与队友都想使用**：需要球面整平的队友在自己本地也装好 UE4SS + 本插件即可。
-- **客机端（实验性支持）**：即使房主未安装，客机端也做了本地即时响应与平滑同步适配；但目前仍属**实验性支持**，受房主网络延迟影响较大，正式大档使用前建议先开个小存档试一下。
+- **客机端（已做双人基础实测）**：`v0.9.1` 优化了客机连入房间时的本地即时响应、地形同步以及耗土 / 免土模式配合，已在两台 Steam 电脑双人联机下实测可用（即使房主未装插件也可配合）；不过目前仅做过双人轻量测试，受房主网络波动影响时表现可能不如单人 / 房主顺滑，正式大档使用前仍建议先备份存档或开小档试一下。
 
 ---
 
